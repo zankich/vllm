@@ -2187,6 +2187,27 @@ def test_symlink_in_shm_is_not_followed(iid, tmp_path):
         _cleanup_file(link)
 
 
+def test_orphan_sweep_follows_shm_path(iid, tmp_path, monkeypatch):
+    """The orphan sweep reads SHM_PATH at call time, not a fixed directory."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    orphan = tmp_path / f"vllm_offload_{iid}-dead.mmap"
+    orphan.write_bytes(b"\0" * PAGE_SIZE)
+    bystander = f"/dev/shm/vllm_offload_{iid}-bystander.mmap"
+    with open(bystander, "wb") as f:
+        f.write(b"\0" * PAGE_SIZE)
+    region = None
+    try:
+        region = _make_region(iid)
+        assert region.mmap_path.startswith(str(tmp_path))
+        assert not orphan.exists(), "an orphan under SHM_PATH must be reclaimed"
+        assert os.path.exists(bystander), "the sweep must not look outside SHM_PATH"
+    finally:
+        if region is not None:
+            region.cleanup()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(bystander)
+
+
 def test_orphaned_reglock_is_reclaimed_with_region(iid):
     """An orphaned .reglock sibling is reclaimed alongside its region.
 

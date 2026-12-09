@@ -130,8 +130,13 @@ def _remove_reglock(path: str) -> bool:
         os.close(fd)
 
 
-_MMAP_GLOB = "/dev/shm/vllm_offload_*.mmap"
-_REGLOCK_GLOB = "/dev/shm/vllm_offload_*.reglock"
+def _mmap_orphan_glob() -> str:
+    return os.path.join(SHM_PATH, "vllm_offload_*.mmap")
+
+
+def _reglock_orphan_glob() -> str:
+    return os.path.join(SHM_PATH, "vllm_offload_*" + _REGLOCK_SUFFIX)
+
 
 # A registration lock file younger than this may still belong to an engine
 # that is registering right now. The file is created moments before the
@@ -185,9 +190,14 @@ def _reclaim_orphaned_regions() -> None:
     while a new engine creates a fresh region under the same name, and
     unlinking the path then would take the new region's file, whose lock
     this fd does not hold.
+
+    Only regions named `vllm_offload_*.mmap` directly under `SHM_PATH` are
+    swept, so a caller-supplied `mmap_path` in that directory with that name
+    pattern is reserved for this module and reclaimed when no process holds
+    it.
     """
     now = time.time()
-    for path in glob.glob(_MMAP_GLOB):
+    for path in glob.glob(_mmap_orphan_glob()):
         try:
             if os.path.getsize(path) == 0:
                 try:
@@ -249,7 +259,7 @@ def _reclaim_orphaned_reglocks() -> None:
     so a young one belongs to an engine that is still starting up.
     """
     now = time.time()
-    for path in glob.glob(_REGLOCK_GLOB):
+    for path in glob.glob(_reglock_orphan_glob()):
         if os.path.exists(path[: -len(_REGLOCK_SUFFIX)]):
             # The region file is still there: the region sweep above
             # reclaims the pair together.
