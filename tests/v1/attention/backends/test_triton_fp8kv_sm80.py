@@ -70,6 +70,14 @@ class _FakePlatform:
         return torch.float8_e4m3fn
 
 
+class _FakeRocmPlatform(_FakePlatform):
+    def is_cuda(self):
+        return False
+
+    def is_rocm(self):
+        return True
+
+
 # --- store-path dtype gate: FP8 KV supported from SM80 on CUDA ---
 
 
@@ -405,23 +413,27 @@ def _calibrated_ct_method():
     return method
 
 
-def _run_kv_cache_quant_init(cap):
+def _run_kv_cache_quant_init(cap, backend=None, platform=None):
     from torch import nn
 
     from vllm.model_executor.layers.attention import attention as attn_mod
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
     layer = nn.Module()
     layer.kv_cache_dtype = "fp8_e5m2"
+    layer.attn_backend = backend or TritonAttentionBackend
     method = _calibrated_ct_method()
     method.create_weights = lambda layer: None
+    if platform is None and cap is not None:
+        platform = _FakePlatform(cap)
     with (
         patch.object(attn_mod, "resolve_quant_method", return_value=method),
         patch.object(attn_mod, "should_load_quant_weights", return_value=True),
     ):
-        if cap is None:
+        if platform is None:
             attn_mod._init_kv_cache_quant(layer, SimpleNamespace(), "layer.0")
         else:
-            with patch("vllm.platforms.current_platform", _FakePlatform(cap)):
+            with patch("vllm.platforms.current_platform", platform):
                 attn_mod._init_kv_cache_quant(layer, SimpleNamespace(), "layer.0")
 
 
@@ -437,6 +449,21 @@ def test_calibrated_scheme_still_rejected_on_sm89_plus():
     # Where e4m3 is available the original restriction stands.
     with pytest.raises(ValueError, match="fp8_e5m2 kv-cache is not supported"):
         _run_kv_cache_quant_init(cap=89)
+
+
+def test_calibrated_scheme_still_rejected_off_cuda():
+    # The relaxation is a sub-SM89 CUDA workaround: other platforms keep
+    # upstream's raise.
+    with pytest.raises(ValueError, match="fp8_e5m2 kv-cache is not supported"):
+        _run_kv_cache_quant_init(cap=None, platform=_FakeRocmPlatform(86))
+
+
+def test_calibrated_scheme_still_rejected_below_sm89_off_triton():
+    # Only the Triton backend serves e5m2 for want of e4m3 below SM89.
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    with pytest.raises(ValueError, match="fp8_e5m2 kv-cache is not supported"):
+        _run_kv_cache_quant_init(cap=86, backend=FlashAttentionBackend)
 
 
 # --- unified attention staging ---
