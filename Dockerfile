@@ -34,7 +34,7 @@ RUN pip show vllm > /tmp/vllm-before.txt \
 
 # Step 3.5: stamp the fork version. The base image's build
 # generates vllm/_version.py from the upstream tag via
-# vcs-versioning, so the image reports "0.35.0"; the fork layer
+# vcs-versioning, so the image reports "0.35.0", and the fork layer
 # must report the fork version. Only the version string changes:
 # __version_tuple__ and commit_id stay upstream's (the tuple feeds
 # collect_env's per-element checks), and pip's dist metadata stays
@@ -114,7 +114,7 @@ print("vanished-key error:", hasattr(offload_base, "OffloadKeyVanishedError"))
 # PCIe P2P fully-connected check custom all-reduce consults. The build
 # container has no GPU driver, so the method cannot run here: check
 # that the source defines it.
-src = sources["vllm.platforms.cuda"].read_text()
+src = sources["vllm.platforms.cuda"].read_text(encoding="utf-8")
 p2p_probe = "def is_p2p_fully_connected" in src
 print("p2p fully-connected probe:", p2p_probe)
 assert p2p_probe, "is_p2p_fully_connected missing from vllm/platforms/cuda.py"
@@ -126,8 +126,8 @@ fi_version = md.version("flashinfer-python")
 print("flashinfer-python:", fi_version)
 assert fi_version == "0.7.6.post1", (
     f"flashinfer-python {fi_version} != 0.7.6.post1, the version "
-    "upstream pins in requirements/cuda.txt; the SM8 large-head fp8 "
-    "probe is recorded against it"
+    "upstream pins in requirements/cuda.txt. The SM8 large-head fp8 "
+    "probe is recorded against it."
 )
 
 # fork version stamp: the image must report the fork version, not
