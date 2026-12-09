@@ -263,8 +263,7 @@ def _region_registration_lock(region: SharedOffloadRegion):
     the shared liveness marks on the region itself, which is what the
     orphan-reclaim sweep probes to tell a live region from an orphan.
     Routing the exclusive lock through a separate inode keeps those marks
-    visible to a racing sweep across the whole registration critical
-    section.
+    visible to a racing sweep during every registration call.
 
     The lock is only an exclusion while every rank holds it on the same
     inode, so a rank that finds the file it opened no longer named by the
@@ -272,6 +271,12 @@ def _region_registration_lock(region: SharedOffloadRegion):
     unlinks the reglock under the lock lets one rank register on the
     orphaned inode while a later rank creates a fresh one, and the two
     critical sections run at once.
+
+    The lock is taken for each host_register call and for a rollback, and
+    released before the pace sleep. A blocked rank waits only while sibling
+    calls hold the lock, never through a sibling's pace sleep, which runs
+    outside the lock. A sweep may remove an aged reglock during a pace
+    sleep, which the inode check above makes safe.
     """
     if getattr(region, "fd", None) is None:
         yield
@@ -283,6 +288,14 @@ def _region_registration_lock(region: SharedOffloadRegion):
     finally:
         fcntl.flock(reglock_fd, fcntl.LOCK_UN)
         os.close(reglock_fd)
+
+
+def _unregister_under_lock(region: SharedOffloadRegion, addresses: list[int]) -> None:
+    """Roll back registered chunks, taking the reglock only when there are any."""
+    if addresses:
+        with _region_registration_lock(region):
+            for registered in reversed(addresses):
+                host_unregister(registered)
 
 
 def pin_mmap_region(
@@ -335,32 +348,39 @@ def pin_mmap_region(
 
     # Register, drain and roll back through the same helper, so a failed
     # chunk leaves neither a pending error nor a partly pinned region. The
-    # registration holds the region's reglock across the whole sequence,
-    # whichever range set this rank registers.
+    # region's reglock is held for each registration call and for the
+    # rollback, not across the pace sleep, whichever range set this rank
+    # registers.
     addresses: list[int] = []
     registered_bytes = 0
-    with _region_registration_lock(region):
-        for offset, size in ranges:
-            address = base_ptr + offset
-            t0 = time.monotonic()
-            stopped = should_stop is not None and should_stop()
-            if not stopped and host_register(address, size):
-                addresses.append(address)
-                registered_bytes += size
-                if pace > 0:
-                    time.sleep((time.monotonic() - t0) * pace)
-                continue
-            if not stopped:
-                logger.warning(
-                    "host_register failed for rank=%d at %.2f of %.2f GB; "
-                    "the offload region stays pageable",
-                    rank,
-                    offset / 1e9,
-                    total_size / 1e9,
-                )
-            for registered in reversed(addresses):
-                host_unregister(registered)
-            return
+    for offset, size in ranges:
+        address = base_ptr + offset
+        stopped = should_stop is not None and should_stop()
+        ok = False
+        if not stopped:
+            try:
+                with _region_registration_lock(region):
+                    t0 = time.monotonic()
+                    ok = host_register(address, size)
+            except BaseException:
+                _unregister_under_lock(region, addresses)
+                raise
+        if ok:
+            addresses.append(address)
+            registered_bytes += size
+            if pace > 0:
+                time.sleep((time.monotonic() - t0) * pace)
+            continue
+        if not stopped:
+            logger.warning(
+                "host_register failed for rank=%d at %.2f of %.2f GB; "
+                "the offload region stays pageable",
+                rank,
+                offset / 1e9,
+                total_size / 1e9,
+            )
+        _unregister_under_lock(region, addresses)
+        return
 
     region.pinned_addresses.extend(addresses)
     region.is_pinned = True

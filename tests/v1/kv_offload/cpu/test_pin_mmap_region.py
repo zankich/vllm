@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """pin_mmap_region holds an exclusive flock on the dedicated
-`<mmap_path>.reglock` file across its whole chunked registration, so
+`<mmap_path>.reglock` file for each `host_register` call and for a
+rollback, never across the pace sleep between calls, so
 concurrent ranks on the same shared mmap serialize against one another
 and the region fd's LOCK_SH liveness mark stays untouched for the
 orphan-reclaim sweep.
@@ -16,6 +17,7 @@ context.
 import contextlib
 import errno
 import fcntl
+import itertools
 import mmap
 import os
 import threading
@@ -28,6 +30,7 @@ import pytest
 
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.kv_offload.cpu import gpu_worker
+from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -124,7 +127,7 @@ def test_registration_takes_flock_on_reglock_fd(monkeypatch, tmp_path):
         os.close(region_fd)
 
 
-def _pin_region_child(region_path, rank, events, barrier, worker_slot_only) -> None:
+def _pin_region_child(region_path, rank, events, barrier, hold_s, pin_kwargs) -> None:
     """Child rank: hold the boot-time LOCK_SH on the region fd, then race
     pin_mmap_region on the given path.
 
@@ -135,7 +138,7 @@ def _pin_region_child(region_path, rank, events, barrier, worker_slot_only) -> N
 
     def register_with_hold(ptr, size):
         events.append(("enter", rank, time.monotonic()))
-        time.sleep(REGISTER_HOLD_SECONDS)
+        time.sleep(hold_s)
         events.append(("exit", rank, time.monotonic()))
         return True
 
@@ -148,10 +151,64 @@ def _pin_region_child(region_path, rank, events, barrier, worker_slot_only) -> N
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         region = _registration_region(region_path, fd, rank=rank)
         barrier.wait(timeout=30)
-        gpu_worker.pin_mmap_region(region, worker_slot_only=worker_slot_only)
+        gpu_worker.pin_mmap_region(region, **pin_kwargs)
         assert region.is_pinned
     finally:
         os.close(fd)
+
+
+def _race_two_ranks(tmp_path, hold_s, **pin_kwargs) -> list[tuple[int, float, float]]:
+    """Race pin_mmap_region from two ranks on one region file and return
+    every host_register call as (rank, enter, exit)."""
+    ctx = get_mp_context()
+    mgr = ctx.Manager()
+    events = mgr.list()
+    barrier = ctx.Barrier(2)
+    region_path = tmp_path / "region"
+    region_path.write_bytes(b"\0" * PAGE_SIZE)
+    reglock_path = str(region_path) + ".reglock"
+    children = [
+        ctx.Process(
+            target=_pin_region_child,
+            args=(str(region_path), rank, events, barrier, hold_s, pin_kwargs),
+        )
+        for rank in (0, 1)
+    ]
+    for child in children:
+        child.start()
+    try:
+        for child in children:
+            child.join(timeout=30)
+        assert all(child.exitcode == 0 for child in children), (
+            "ranks did not serialize; one or more deadlocked against the "
+            "other's LOCK_SH on the shared region inode"
+        )
+        assert os.path.exists(reglock_path), (
+            "registration must serialize through a dedicated reglock file"
+        )
+        seen = list(events)
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=10)
+        mgr.shutdown()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(reglock_path)
+    calls = []
+    for rank in (0, 1):
+        enters = [t for kind, r, t in seen if r == rank and kind == "enter"]
+        exits = [t for kind, r, t in seen if r == rank and kind == "exit"]
+        assert len(enters) == len(exits)
+        calls += [(rank, enter, exit_) for enter, exit_ in zip(enters, exits)]
+    return calls
+
+
+def _assert_no_cross_rank_overlap(calls) -> None:
+    for (ra, a0, a1), (rb, b0, b1) in itertools.combinations(calls, 2):
+        assert ra == rb or a1 <= b0 or b1 <= a0, (
+            f"two ranks inside host_register at once: {calls}"
+        )
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])
@@ -165,57 +222,29 @@ def test_registration_serializes_two_ranks_on_shared_region(tmp_path, worker_slo
     serialization must run through a dedicated reglock file rather than
     the region fd, where each rank's LOCK_SH would block the other's
     LOCK_EX and deadlock the boot."""
-    ctx = get_mp_context()
-    mgr = ctx.Manager()
-    events = mgr.list()
-    barrier = ctx.Barrier(2)
-    region_path = tmp_path / "region"
-    region_path.write_bytes(b"\0" * PAGE_SIZE)
-    reglock_path = str(region_path) + ".reglock"
+    calls = _race_two_ranks(
+        tmp_path, REGISTER_HOLD_SECONDS, worker_slot_only=worker_slot_only
+    )
+    _assert_no_cross_rank_overlap(calls)
 
-    children = [
-        ctx.Process(
-            target=_pin_region_child,
-            args=(str(region_path), rank, events, barrier, worker_slot_only),
-        )
-        for rank in (0, 1)
-    ]
-    for child in children:
-        child.start()
-    try:
-        for child in children:
-            child.join(timeout=30)
-        assert all(child.exitcode == 0 for child in children), (
-            "ranks did not serialize; one or more deadlocked against the "
-            "other's LOCK_SH on the shared region inode"
-        )
 
-        seen = list(events)
-        # Each rank's critical section spans its first enter to its last
-        # exit, so every held call of a multi-call registration counts.
-        intervals: dict[int, tuple[float, float]] = {}
-        for kind, rank, t in seen:
-            start, end = intervals.get(rank, (t, t))
-            if kind == "enter":
-                start = min(start, t)
-            else:
-                end = max(end, t)
-            intervals[rank] = (start, end)
-        (a_enter, a_exit), (b_enter, b_exit) = intervals.values()
-        assert a_exit < b_enter or b_exit < a_enter, (
-            f"critical sections overlapped: {intervals}"
+def test_ranks_interleave_paced_chunks_without_overlapping_registrations(tmp_path):
+    """Two ranks pacing chunked registration on one region never overlap
+    inside host_register, and one rank registers during the other's pace
+    sleep."""
+    calls = _race_two_ranks(tmp_path, 0.2, max_chunk_bytes=2 * PAGE_SIZE, pace=1.0)
+    assert len(calls) == 8
+    _assert_no_cross_rank_overlap(calls)
+    spans = {
+        r: (
+            min(c[1] for c in calls if c[0] == r),
+            max(c[2] for c in calls if c[0] == r),
         )
-        assert os.path.exists(reglock_path), (
-            "registration must serialize through a dedicated reglock file"
-        )
-    finally:
-        for child in children:
-            if child.is_alive():
-                child.terminate()
-                child.join(timeout=10)
-        mgr.shutdown()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(reglock_path)
+        for r in (0, 1)
+    }
+    assert any(spans[1 - r][0] < enter < spans[1 - r][1] for r, enter, _ in calls), (
+        f"ranks never interleaved, the lock spans the pace sleep: {calls}"
+    )
 
 
 def test_registration_lock_keeps_shared_liveness_mark(monkeypatch, tmp_path):
@@ -224,8 +253,8 @@ def test_registration_lock_keeps_shared_liveness_mark(monkeypatch, tmp_path):
     Every participant holds that shared mark for the engine's lifetime
     and the reclaim sweep probes it to tell a live region from an orphan.
     Registration serializes through a dedicated reglock file, so the mark
-    stays visible to a concurrent sweep across the whole cudaHostRegister
-    critical section."""
+    stays visible to a concurrent sweep during every cudaHostRegister
+    call."""
     monkeypatch.setattr(gpu_worker, "host_register", MagicMock(return_value=True))
     monkeypatch.setattr(gpu_worker, "host_unregister", MagicMock())
     monkeypatch.setattr(gpu_worker, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
@@ -586,3 +615,162 @@ def test_registration_lock_releases_fd_when_recheck_raises(monkeypatch, tmp_path
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(probe)
+
+
+def test_lock_failure_on_a_later_chunk_rolls_back_earlier_chunks(monkeypatch, tmp_path):
+    """A reglock that cannot be taken for a later chunk must not strand the
+    chunks already registered: they are unregistered, the failure propagates
+    and the region stays pageable."""
+    register = MagicMock(return_value=True)
+    unregister = MagicMock()
+    monkeypatch.setattr(gpu_worker, "host_register", register)
+    monkeypatch.setattr(gpu_worker, "host_unregister", unregister)
+
+    real_open = gpu_worker._open_and_lock_reglock
+    opens = []
+
+    def open_failing_on_second_call(reglock_path):
+        opens.append(reglock_path)
+        if len(opens) == 2:
+            raise OSError(errno.EMFILE, "too many open files")
+        return real_open(reglock_path)
+
+    monkeypatch.setattr(
+        gpu_worker, "_open_and_lock_reglock", open_failing_on_second_call
+    )
+
+    region_path = tmp_path / "region"
+    region_path.write_bytes(b"\0" * PAGE_SIZE)
+    region_fd = os.open(region_path, os.O_RDWR)
+    try:
+        region = _registration_region(str(region_path), region_fd)
+        with pytest.raises(OSError) as exc_info:
+            gpu_worker.pin_mmap_region(region, max_chunk_bytes=2 * PAGE_SIZE)
+        assert exc_info.value.errno == errno.EMFILE
+        assert register.call_count == 1
+        unregister.assert_called_once_with(region._base.data_ptr())
+        assert len(opens) == 3, "call 1, the failing call 2 and the rollback"
+        assert not region.is_pinned
+        assert region.pinned_addresses == []
+    finally:
+        os.close(region_fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(str(region_path) + ".reglock")
+
+
+def test_sweep_between_paced_calls_keeps_ranks_exclusive(monkeypatch, tmp_path):
+    """The reglock is free during a pace sleep, so a sweep may unlink it
+    there. A sibling blocked on the unlinked inode must notice and move to
+    the file the path names now, so its registration never overlaps the
+    paced rank's next call."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    region_path = tmp_path / "vllm_offload_sweep-test.mmap"
+    region_path.write_bytes(b"\0" * PAGE_SIZE)
+    reglock_path = str(region_path) + ".reglock"
+    fds = [os.open(region_path, os.O_RDWR) for _ in range(2)]
+    # The creator unlinks the region name once mapped, which leaves the
+    # reglock as the only name the sweep can reclaim.
+    os.unlink(region_path)
+
+    calls: list[tuple[str, float, float]] = []
+
+    def register_with_hold(ptr, size):
+        start = time.monotonic()
+        time.sleep(0.2)
+        calls.append((threading.current_thread().name, start, time.monotonic()))
+        return True
+
+    monkeypatch.setattr(gpu_worker, "host_register", register_with_hold)
+    monkeypatch.setattr(gpu_worker, "host_unregister", MagicMock())
+
+    sibling_blocked = threading.Event()
+
+    def rank_flock(fd, op):
+        if threading.current_thread().name == "rank-b" and op == fcntl.LOCK_EX:
+            sibling_blocked.set()
+        fcntl.flock(fd, op)
+
+    def sweep_flock(fd, op):
+        # Start the sibling once the sweep holds its probe lock, and keep the
+        # lock until the sibling is queued behind it.
+        fcntl.flock(fd, op)
+        if op & fcntl.LOCK_NB:
+            sibling.start()
+            assert sibling_blocked.wait(timeout=10)
+
+    def with_flock(flock):
+        return SimpleNamespace(
+            LOCK_SH=fcntl.LOCK_SH,
+            LOCK_EX=fcntl.LOCK_EX,
+            LOCK_NB=fcntl.LOCK_NB,
+            LOCK_UN=fcntl.LOCK_UN,
+            flock=flock,
+        )
+
+    monkeypatch.setattr(gpu_worker, "fcntl", with_flock(rank_flock))
+    monkeypatch.setattr(region_module, "fcntl", with_flock(sweep_flock))
+
+    swept = []
+    real_remove = region_module._remove_reglock
+
+    def remove_and_record(path):
+        swept.append(real_remove(path))
+        return swept[-1]
+
+    monkeypatch.setattr(region_module, "_remove_reglock", remove_and_record)
+
+    region_a = _registration_region(str(region_path), fds[0], rank=0)
+    region_b = _registration_region(str(region_path), fds[1], rank=1)
+    sibling = threading.Thread(
+        target=gpu_worker.pin_mmap_region, args=(region_b,), name="rank-b"
+    )
+
+    def sweep_during_pace_sleep(seconds):
+        if sibling.ident is not None:
+            return
+        old = time.time() - 10 * region_module._MIN_ORPHAN_AGE_S
+        os.utime(reglock_path, (old, old))
+        region_module._reclaim_orphaned_reglocks()
+        assert swept == [True], "the sweep must reclaim the reglock left free"
+
+    monkeypatch.setattr(
+        gpu_worker,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=sweep_during_pace_sleep),
+    )
+    try:
+        gpu_worker.pin_mmap_region(region_a, max_chunk_bytes=2 * PAGE_SIZE, pace=1.0)
+        sibling.join(timeout=30)
+    finally:
+        for fd in fds:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(reglock_path)
+    assert region_a.is_pinned and region_b.is_pinned
+    assert len(calls) == 5
+    for (name_a, a0, a1), (name_b, b0, b1) in itertools.combinations(calls, 2):
+        assert name_a == name_b or a1 <= b0 or b1 <= a0, (
+            f"two ranks inside host_register at once: {calls}"
+        )
+
+
+def test_host_register_raise_rolls_back_earlier_chunks(monkeypatch, tmp_path):
+    """A host_register call that raises must not strand the chunk already
+    registered: it is unregistered before the error propagates."""
+    register = MagicMock(side_effect=[True, RuntimeError("cudaHostRegister failed")])
+    unregister = MagicMock()
+    monkeypatch.setattr(gpu_worker, "host_register", register)
+    monkeypatch.setattr(gpu_worker, "host_unregister", unregister)
+
+    region_path = tmp_path / "region"
+    region_path.write_bytes(b"\0" * PAGE_SIZE)
+    region_fd = os.open(region_path, os.O_RDWR)
+    try:
+        region = _registration_region(str(region_path), region_fd)
+        with pytest.raises(RuntimeError):
+            gpu_worker.pin_mmap_region(region, max_chunk_bytes=2 * PAGE_SIZE)
+        unregister.assert_called_once_with(region._base.data_ptr())
+    finally:
+        os.close(region_fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(str(region_path) + ".reglock")

@@ -79,18 +79,22 @@ def _reglock_matches_path(fd: int, path: str) -> bool:
 def _remove_reglock(path: str) -> bool:
     """Unlink a registration lock file unless a rank holds its lock.
 
-    The lock is the only thing that separates a live registration from a
-    leftover file, and it is held for the whole registration critical
-    section, so taking it before the unlink is what keeps the removal
-    from splitting that section: a rank that opens the path after the
-    unlink gets a new inode and would no longer exclude a rank that
-    already holds the old one.
+    The lock is the only thing that separates a rank inside a registration
+    call from a leftover file. A rank holds it for each `host_register` call
+    and for a rollback and, when paced, releases it for the sleep between
+    calls, so taking it before the unlink keeps the removal from splitting a
+    call: a rank that opens the path after the unlink gets a new inode and
+    would no longer exclude a rank that already holds the old one.
 
     The lock is not enough on its own: two removers can open the same
     file, and the second one's lock is on an inode the first has already
     unlinked, while a rank may have created a new file under the same
     name. The file is unlinked only when it is still the file the path
-    names, so no remover takes away a file it does not own.
+    names, so no remover takes away a file it does not own. A removal
+    between two calls of a paced rank is possible. Exclusion survives it
+    because `_open_and_lock_reglock` re-checks the inode after taking the
+    lock, so a rank that waited on the removed file retries on the file the
+    path names now.
 
     Returns whether the file was removed.
     """
@@ -146,6 +150,11 @@ def _reglock_orphan_glob() -> str:
 # The window is comfortably above the gap between a rank finishing its own
 # page populate after the barrier and opening the reglock, so the ranks of
 # an engine that is still coming up all reach the lock inside the window.
+# The age gate covers ranks that have not reached the lock yet. A paced
+# registration that outlasts the window leaves the lock free between its
+# calls, so another engine's sweep can remove a live reglock older than the
+# window. Exclusion then rests on the inode re-check in
+# `_open_and_lock_reglock`, not on the age.
 _MIN_ORPHAN_AGE_S = 90.0
 
 
@@ -174,8 +183,11 @@ def _reclaim_orphaned_regions() -> None:
     is the probe for the whole region: once it proves orphaned, the
     numbered segment files mapped back to back beneath the region are
     unlinked with it, and the reglock sibling is reclaimed through the
-    same locked removal, so a rank holding the lock (a reused engine id)
-    keeps its file for the orphan sweep to take later.
+    same locked removal, so a rank inside a registration call (a reused
+    engine id) keeps its file for the orphan sweep to take later. A paced
+    rank between two calls holds no lock, so the removal can take its
+    file, and the inode re-check in `_open_and_lock_reglock` keeps the
+    ranks exclusive.
 
     Zero-length files are a region mid-creation, not orphans: a base is
     empty only between its creator's `O_EXCL` create and the `ftruncate`
@@ -253,10 +265,13 @@ def _reclaim_orphaned_reglocks() -> None:
     A reglock is only taken when the region it belongs to is gone -- a
     region file that is still there is reclaimed together with its lock
     by the region sweep above -- and when nothing holds its lock, which
-    is the case only when no rank is inside the registration critical
-    section. Its age says the rest: the lock file is created moments
-    before the registration that uses it and is never written to again,
-    so a young one belongs to an engine that is still starting up.
+    is the case whenever no rank is inside a registration call, a paced
+    rank's sleep between calls included. Its age says the rest: the lock
+    file is created moments before the registration that uses it and is
+    never written to again, so a young one belongs to an engine that is
+    still starting up. An older file can still belong to a rank sleeping
+    between calls, so the removal relies on the inode re-check in
+    `_open_and_lock_reglock` to keep the ranks exclusive.
     """
     now = time.time()
     for path in glob.glob(_reglock_orphan_glob()):
@@ -813,8 +828,10 @@ class SharedOffloadRegion:
         # whoever created the region: the barrier flow drops the region name
         # at construction, which leaves the reglock as the only name this
         # engine owns in /dev/shm. The lock itself guards the removal, so a
-        # rank still inside the registration keeps the file and the orphan
-        # sweep takes it later.
+        # rank inside a registration call keeps the file and the orphan sweep
+        # takes it later. A paced rank between two calls holds no lock, so
+        # its file can go, and the inode re-check in `_open_and_lock_reglock`
+        # keeps the ranks exclusive.
         mmap_path = getattr(self, "mmap_path", None)
         if mmap_path:
             reglock_path = mmap_path + _REGLOCK_SUFFIX
