@@ -2480,3 +2480,24 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     # k1 is now older than k4, but the promotion restored its lease.
     out = mgr.prepare_store(to_keys([5]), evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
+
+
+def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
+    """A chunk promoted from a secondary tier completes through complete_write
+    and must carry a slot-checksum record, or the first lookup evicts it."""
+    num_chunks, row_bytes = 4, 16
+    region = _mock_mmap_region(num_chunks, row_bytes)
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=num_chunks, mmap_region=region)
+    view = region.create_kv_memoryview().cast("B")
+    primary._kv_bytes = view
+    primary._integrity = {}
+    key = to_keys([1])[0]
+    out = primary.prepare_write([key], _CTX)
+    assert out is not None
+    start = int(out.store_spec.chunk_ids[0]) * row_bytes  # type: ignore[attr-defined]
+    view[start : start + row_bytes] = b"\x07" * row_bytes
+    primary.complete_write(out.keys_to_store, _CTX)
+    assert key in primary._integrity
+    assert primary.lookup(key, ReqContext(req_id="promoted")) is LookupResult.HIT
+    stored = bytes(view[start : start + row_bytes])
+    assert primary.verify_stored_slot(key, stored) is True
