@@ -97,6 +97,8 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # Requests whose load was never issued; reported as failed receives.
+    failed_loads: set[ReqId] = field(default_factory=set)
 
 
 @dataclass
