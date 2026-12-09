@@ -343,6 +343,10 @@ class CudaPlatformBase(Platform):
         raise NotImplementedError
 
     @classmethod
+    def is_p2p_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        return cls.is_fully_connected(physical_device_ids)
+
+    @classmethod
     def is_pin_memory_available(cls) -> bool:
         if in_wsl():
             # WSL1 has no CUDA support, so being on the CUDA platform under
@@ -883,13 +887,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     @with_nvml_context
     def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
-        """Query if the set of gpus are fully connected by nvlink (1 hop).
-
-        Falls back to the generic P2P capability when NVLink is absent:
-        the CUSTOM all-reduce path needs direct peer access, not NVLink
-        specifically, and PCIe-only boxes with P2P across every pair
-        (nvidia-smi topo -p2p OK) run the one-shot IPC kernel fine.
-        """
+        """Query if the set of gpus are fully connected by nvlink (1 hop)."""
         handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
         for i, handle in enumerate(handles):
             for j, peer_handle in enumerate(handles):
@@ -901,25 +899,43 @@ class NvmlCudaPlatform(CudaPlatformBase):
                             pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
                         )
                         if p2p_status != pynvml.NVML_P2P_STATUS_OK:
-                            # No NVLink; the custom all-reduce kernel needs
-                            # direct peer read/write, not NVLink specifically.
-                            for caps in (
-                                pynvml.NVML_P2P_CAPS_INDEX_READ,
-                                pynvml.NVML_P2P_CAPS_INDEX_WRITE,
-                            ):
-                                p2p_status = pynvml.nvmlDeviceGetP2PStatus(
-                                    handle,
-                                    peer_handle,
-                                    caps,
-                                )
-                                if p2p_status != pynvml.NVML_P2P_STATUS_OK:
-                                    return False
+                            return False
                     except pynvml.NVMLError:
                         logger.exception(
                             "NVLink detection failed. This is normal if"
                             " your machine has no NVLink equipped."
                         )
                         return False
+        return True
+
+    @classmethod
+    @with_nvml_context
+    def is_p2p_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        """Query if every pair of gpus has NVLink or direct PCIe P2P read and write.
+
+        The custom all-reduce kernel needs direct peer access, not NVLink
+        specifically.
+        """
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
+        caps_options = (
+            (pynvml.NVML_P2P_CAPS_INDEX_NVLINK,),
+            (pynvml.NVML_P2P_CAPS_INDEX_READ, pynvml.NVML_P2P_CAPS_INDEX_WRITE),
+        )
+        try:
+            for i, handle in enumerate(handles):
+                for peer_handle in handles[i + 1 :]:
+                    if not any(
+                        all(
+                            pynvml.nvmlDeviceGetP2PStatus(handle, peer_handle, caps)
+                            == pynvml.NVML_P2P_STATUS_OK
+                            for caps in option
+                        )
+                        for option in caps_options
+                    ):
+                        return False
+        except pynvml.NVMLError:
+            logger.exception("P2P detection failed.")
+            return False
         return True
 
     @classmethod

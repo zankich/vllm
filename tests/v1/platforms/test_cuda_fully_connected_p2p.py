@@ -2,19 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """P2P-aware fully-connected probe for the custom all-reduce path.
 
-Stock is_fully_connected only accepts NVLink between every pair, so
-PCIe-only boxes with working P2P across all GPU pairs (nvidia-smi topo
--p2p OK on every pair) are rejected from the CUSTOM all-reduce path at
-world_size > 2, a path the hardware supports (one-shot IPC over P2P),
-leaving PYNCCL's per-hop latency floor on decode's small messages. This
-tree accepts generic P2P when NVLink is absent: the custom kernel's
-requirement is direct peer access, not NVLink specifically.
+is_fully_connected stays NVLink-only, as upstream has it, so PCIe-only
+boxes with working P2P across all GPU pairs (nvidia-smi topo -p2p OK on
+every pair) answer False there. is_p2p_fully_connected accepts generic
+P2P read and write when NVLink is absent, and custom all-reduce consults
+it on CUDA: the custom kernel's requirement is direct peer access, not
+NVLink specifically, so the CUSTOM path stays open at world_size > 2
+instead of leaving PYNCCL's per-hop latency floor on decode's small
+messages.
 """
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 
-def _probe(monkeypatch, nvlink_ok, read_ok, write_ok):
+class _ReachedCanP2P(Exception):
+    pass
+
+
+def _wrong_probe(ids):
+    raise AssertionError("the wrong fully-connected probe was consulted")
+
+
+def _probe(monkeypatch, nvlink_ok, read_ok, write_ok, method="is_p2p_fully_connected"):
     """Mock one P2P status answer per caps index, the way the probe fans
     out: NVLink first, then READ and WRITE separately. The mesh needs
     READ and WRITE both, so each caps index gets its own answer."""
@@ -40,12 +52,10 @@ def _probe(monkeypatch, nvlink_ok, read_ok, write_ok):
     # cuda_mod.with_nvml_context now would be a no-op and the real
     # pynvml.nvmlInit() would run; re-bind the method to the undecorated
     # function (@wraps left it on __wrapped__) instead.
-    undecorated = getattr(  # noqa: B009
-        cuda_mod.NvmlCudaPlatform, "is_fully_connected"
-    ).__func__.__wrapped__
+    undecorated = getattr(cuda_mod.NvmlCudaPlatform, method).__func__.__wrapped__
     monkeypatch.setattr(
         cuda_mod.NvmlCudaPlatform,
-        "is_fully_connected",
+        method,
         classmethod(undecorated),
         raising=False,
     )
@@ -55,7 +65,7 @@ def _probe(monkeypatch, nvlink_ok, read_ok, write_ok):
         classmethod(lambda cls, i: i),
         raising=False,
     )
-    return cuda_mod.NvmlCudaPlatform.is_fully_connected([0, 1, 2, 3])
+    return getattr(cuda_mod.NvmlCudaPlatform, method)([0, 1, 2, 3])
 
 
 def test_probe_answers_without_real_nvml_init(monkeypatch):
@@ -114,3 +124,117 @@ def test_half_p2p_mesh_rejected(monkeypatch, read_ok, write_ok):
 def test_nvlink_fast_path(monkeypatch):
     # NVLink on every pair: fully connected without consulting P2P.
     assert _probe(monkeypatch, nvlink_ok=True, read_ok=False, write_ok=False) is True
+
+
+def test_is_fully_connected_rejects_p2p_only_mesh(monkeypatch):
+    # is_fully_connected keeps upstream's NVLink-only answer: a P2P-only
+    # mesh is not fully connected for its other callers.
+    assert (
+        _probe(
+            monkeypatch,
+            nvlink_ok=False,
+            read_ok=True,
+            write_ok=True,
+            method="is_fully_connected",
+        )
+        is False
+    )
+
+
+def test_is_fully_connected_accepts_nvlink_mesh(monkeypatch):
+    assert (
+        _probe(
+            monkeypatch,
+            nvlink_ok=True,
+            read_ok=False,
+            write_ok=False,
+            method="is_fully_connected",
+        )
+        is True
+    )
+
+
+def test_p2p_probe_defaults_to_is_fully_connected(monkeypatch):
+    # Platforms without an override answer the P2P probe with
+    # is_fully_connected, so NonNvmlCudaPlatform keeps its answer.
+    from vllm.platforms import cuda as cuda_mod
+
+    monkeypatch.setattr(
+        cuda_mod.NonNvmlCudaPlatform,
+        "is_fully_connected",
+        classmethod(lambda c, i: True),
+    )
+    assert cuda_mod.NonNvmlCudaPlatform.is_p2p_fully_connected([0, 1]) is True
+
+
+def _construct_custom_allreduce(monkeypatch, *, is_cuda, p2p, plain):
+    """Run CustomAllreduce.__init__ on a four-rank stand-in up to the
+    P2P capability test, with the platform answering each probe."""
+    import vllm.distributed.device_communicators.custom_all_reduce as car
+    from vllm.distributed.device_communicators.nvlink_fabric import (
+        SymmetricMemoryTopology,
+    )
+    from vllm.platforms.interface import DeviceCapability
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: is_cuda,
+        is_cuda_alike=lambda: True,
+        is_rocm=lambda: False,
+        is_device_capability_family=lambda *args: False,
+        get_device_capability=lambda: DeviceCapability(8, 6),
+        visible_device_id_to_physical_device_id=lambda i: i,
+        is_fully_connected=plain,
+        is_p2p_fully_connected=p2p,
+    )
+
+    def all_gather(out, tensor, group=None):
+        for i, t in enumerate(out):
+            t.copy_(torch.tensor([i]))
+
+    def reached_can_p2p(rank, world_size):
+        raise _ReachedCanP2P
+
+    monkeypatch.setattr(car, "current_platform", platform)
+    monkeypatch.setattr(car, "custom_ar", True)
+    monkeypatch.setattr(
+        car,
+        "get_symmetric_memory_topology",
+        lambda group: SymmetricMemoryTopology.INTRA_NODE,
+    )
+    monkeypatch.setattr(
+        car,
+        "dist",
+        SimpleNamespace(
+            Backend=torch.distributed.Backend,
+            get_backend=lambda group: "gloo",
+            get_rank=lambda group=None: 0,
+            get_world_size=lambda group=None: 4,
+            all_gather=all_gather,
+        ),
+    )
+    monkeypatch.setattr(car, "_can_p2p", reached_can_p2p)
+    return car.CustomAllreduce(object(), torch.device("cuda", 0))
+
+
+def test_custom_allreduce_consults_p2p_probe_on_cuda(monkeypatch):
+    # A four-GPU mesh only the P2P probe accepts clears the
+    # world_size > 2 gate and reaches the P2P capability test.
+    with pytest.raises(_ReachedCanP2P):
+        _construct_custom_allreduce(
+            monkeypatch, is_cuda=True, p2p=lambda ids: True, plain=_wrong_probe
+        )
+
+
+def test_custom_allreduce_disabled_when_p2p_probe_rejects(monkeypatch):
+    ca = _construct_custom_allreduce(
+        monkeypatch, is_cuda=True, p2p=lambda ids: False, plain=_wrong_probe
+    )
+    assert ca.disabled is True
+
+
+def test_non_cuda_platform_keeps_is_fully_connected_probe(monkeypatch):
+    # ROCm and out-of-tree platforms keep asking is_fully_connected.
+    with pytest.raises(_ReachedCanP2P):
+        _construct_custom_allreduce(
+            monkeypatch, is_cuda=False, p2p=_wrong_probe, plain=lambda ids: True
+        )
