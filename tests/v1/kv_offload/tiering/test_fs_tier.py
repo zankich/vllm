@@ -41,6 +41,7 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs import integrity
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -1818,6 +1819,79 @@ def test_mismatch_removal_spares_sibling_group_files(fs_tier):
 
     assert not os.path.exists(path0)
     assert os.path.exists(sibling), "sibling group files must be untouched"
+
+
+# ---------------------------------------------------------------------------
+# Read-only tier guard: a tier that cannot write never touches the cache
+# ---------------------------------------------------------------------------
+
+
+def test_read_only_tier_boots_without_writing_an_xattr(tmp_path, monkeypatch):
+    calls: list[str] = []
+    real_setxattr = os.setxattr
+
+    def recording_setxattr(path, *args, **kwargs):
+        calls.append(str(path))
+        return real_setxattr(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "setxattr", recording_setxattr)
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        primary_kv_view=memoryview(tensor.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=1,
+        n_write_threads=1,
+        access_mode="read",
+    )
+    try:
+        assert calls == []
+    finally:
+        tier.shutdown()
+
+
+@pytest.fixture
+def fs_read_tier(tmp_path):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
+        primary_kv_view=memoryview(tensor.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=1,
+        n_write_threads=1,
+        enable_kv_events=True,
+        locality="LOCAL",
+        access_mode="read",
+    )
+    yield tier
+    tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing_record", "foreign_record", "tampered_payload"]
+)
+def test_read_only_tier_rejects_without_removing(fs_tier, fs_read_tier, damage):
+    """A read tier fails a load it cannot verify as a miss, but leaves the
+    payload in place and announces no removal, at each integrity site."""
+    writer, tensor = fs_tier
+    reader = fs_read_tier
+    _store_blocks(writer, tensor, [(0, 0.25)])
+    path = writer.file_mapper.get_file_name(key(0))
+    if damage == "missing_record":
+        _strip_record(path)
+    elif damage == "foreign_record":
+        integrity.write_record(path, bytes(key(9)), b"other payload")
+    else:
+        with open(path, "r+b") as f:
+            f.write(b"\x01" * os.path.getsize(path))
+    ctx = ReqContext(req_id=f"read-only-{damage}")
+    assert lookup_and_wait(reader, [key(0)], ctx=ctx) == [LookupResult.HIT]
+    reader.submit_load(make_job(2, [key(0)], [1], is_promotion=True))
+    assert not drain(reader)[0].success, "an unverifiable block must fail the load"
+    assert os.path.exists(path), "a read tier must not remove the payload"
+    assert not any(ev.removed for ev in reader.take_events())
 
 
 # ---------------------------------------------------------------------------

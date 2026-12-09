@@ -207,8 +207,12 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
         # Integrity records ride user.* xattrs on the payload files; refuse to
-        # serve as a silent 100% miss on filesystems without them.
-        integrity.probe_xattr(root_dir)
+        # serve as a silent 100% miss on filesystems without them. A tier that
+        # cannot write must not write, and may sit on a read-only mount where
+        # the probe write raises EROFS and would be reported as missing xattr
+        # support.
+        if self.access_mode.can_write:
+            integrity.probe_xattr(root_dir)
 
         # Cascade cross-check: optional callable (key, payload) -> bool |
         # None from the primary tier's recorded checksums. False refuses
@@ -320,7 +324,8 @@ class FileSystemTierManager(SecondaryTierManager):
     def submit_load(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
         # Track this load's keys so a failed promotion can mark only its failed
-        # keys as a miss (see get_finished_jobs).
+        # keys as a miss (see get_finished_jobs). Only a tier that can write
+        # makes the record and mismatch removals in the load task.
         keys = list(job_metadata.keys)
         self._load_job_keys[job_id] = keys
         self._job_block_counts[job_id] = len(keys)
@@ -340,8 +345,9 @@ class FileSystemTierManager(SecondaryTierManager):
                 for path, key in zip(paths, keys):
                     record = integrity.read_record(path)
                     if record is None or record[0] != bytes(key):
-                        integrity.remove_block(path, "record")
-                        removed.append(key)
+                        if self.access_mode.can_write:
+                            integrity.remove_block(path, "record")
+                            removed.append(key)
                         raise OSError(f"integrity record missing or foreign for {path}")
                     try:
                         st = os.stat(path)
@@ -374,8 +380,9 @@ class FileSystemTierManager(SecondaryTierManager):
                             key, view_b[offset : offset + self._block_size]
                         )
                     ):
-                        integrity.remove_block(path, "mismatch")
-                        removed.append(key)
+                        if self.access_mode.can_write:
+                            integrity.remove_block(path, "mismatch")
+                            removed.append(key)
                         failure = OSError(f"integrity checksum mismatch for {path}")
                         # Blocks before the failing one passed verification
                         # and are kept, per the partial-keep contract.
