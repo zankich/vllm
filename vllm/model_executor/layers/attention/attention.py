@@ -246,14 +246,17 @@ def _init_kv_cache_quant(
             )
             if _scheme_calibrated:
                 # Below SM89, e5m2 is the only fp8 KV flavor triton can
-                # compile, so allow it even for checkpoints with a calibrated
-                # kv_cache_scheme: the static scales were calibrated for e4m3
-                # semantics, and e5m2 storage adds mantissa noise (2-bit vs
-                # 3-bit) but no range risk. Keep the raise on SM89+ where
-                # e4m3 is available.
+                # compile, so the Triton backend allows it even for
+                # checkpoints with a calibrated kv_cache_scheme: the static
+                # scales were calibrated for e4m3 semantics, and e5m2 storage
+                # adds mantissa noise (2-bit vs 3-bit) but no range risk.
                 from vllm.platforms import current_platform as _cp
 
-                if _cp.is_cuda() and _cp.has_device_capability(89):
+                if (
+                    not _cp.is_cuda()
+                    or _cp.has_device_capability(89)
+                    or layer.attn_backend.get_name() != "TRITON_ATTN"
+                ):
                     raise ValueError(
                         "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
                     )
