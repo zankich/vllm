@@ -1223,12 +1223,12 @@ def unified_attention(
     # SM80/86 shared memory (100KB per block) cannot hold the default
     # head_dim-512 prefill tiles with Triton's default pipelining (114944 B
     # required against the 101376 B limit). Cap num_stages at 1 and halve
-    # the prefill tile for large heads on sub-SM90 devices — only for
+    # the prefill tile for large heads below SM89 — only for
     # fp8-KV serving, the workload the constraint was measured on; every
-    # other sub-SM90 prefill keeps stock launch behavior.
+    # other prefill keeps stock launch behavior.
     if (
         current_platform.is_cuda()
-        and not current_platform.has_device_capability(90)
+        and not current_platform.has_device_capability(89)
         and k.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
     ):
         if launch_num_stages is None:

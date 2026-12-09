@@ -482,7 +482,9 @@ class _KernelCapture:
         return launch
 
 
-def _launch_prefill_below_sm90(kv_dtype: torch.dtype, head_size: int) -> dict:
+def _launch_prefill_below_sm90(
+    kv_dtype: torch.dtype, head_size: int, cap: int = 80
+) -> dict:
     """Run one prefill through unified_attention on a mocked sub-SM90 CUDA
     platform and return the kwargs the kernel launch received."""
     from vllm.v1.attention.ops import triton_unified_attention as tua
@@ -498,7 +500,7 @@ def _launch_prefill_below_sm90(kv_dtype: torch.dtype, head_size: int) -> dict:
 
     capture = _KernelCapture()
     with (
-        patch.object(tua, "current_platform", _FakePlatform(80)),
+        patch.object(tua, "current_platform", _FakePlatform(cap)),
         patch.object(tua, "kernel_unified_attention", capture),
     ):
         tua.unified_attention(
@@ -553,10 +555,21 @@ def test_fp8_large_head_prefill_below_sm90_keeps_stage_cap():
     assert kwargs["TILE_SIZE"] == 16
 
 
+@pytest.mark.parametrize("head_size", [128, 512])
+def test_fp8_prefill_on_sm89_keeps_default_launch(head_size):
+    """SM89 compiles e4m3 natively and keeps upstream's launch: the stage
+    cap and tile halving apply only below SM89."""
+    kwargs = _launch_prefill_below_sm90(
+        torch.float8_e4m3fn, head_size=head_size, cap=89
+    )
+    assert "num_stages" not in kwargs
+    assert kwargs["TILE_SIZE"] == 32
+
+
 # --- end-to-end on a real sub-SM89 GPU: store + prefill as e5m2 ---
 
 
-@pytest.mark.skipif(not _IS_SUB_SM90_CUDA, reason="needs a CUDA device below SM90")
+@pytest.mark.skipif(not _IS_SUB_SM89_CUDA, reason="needs a CUDA device below SM89")
 @pytest.mark.parametrize("head_size", [128, 256, 512])
 def test_store_and_attend_e5m2_end_to_end(head_size):
     """Store bf16 KV through the cache-store wrapper into a uint8 cache on a
