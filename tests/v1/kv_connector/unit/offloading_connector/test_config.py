@@ -575,7 +575,9 @@ def test_offloading_skips_scratch_group():
     assert offloading_config.worker_kv_bytes_per_block == page_size
 
 
-def test_hisparse_offloads_only_indexer_group():
+def test_hisparse_offloads_every_device_prefix_group():
+    """HiSparse owns only the host-resident group; a prefix hit also needs the
+    device-only groups (indexer, Mamba state), so all of them are offloaded."""
     source = make_kv_cache_group(
         ["source"],
         _full_attention_spec(),
@@ -589,7 +591,7 @@ def test_hisparse_offloads_only_indexer_group():
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[source, indexer],
+        kv_cache_groups=[source, indexer, _mamba_group(["mamba"])],
         hisparse_host_num_blocks=4,
     )
     config = _make_vllm_config()
@@ -601,8 +603,11 @@ def test_hisparse_offloads_only_indexer_group():
 
     assert [
         (group.group_id, group.layer_names) for group in offloading_config.groups
-    ] == [(1, ("indexer",))]
-    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
+    ] == [(1, ("indexer",)), (2, ("mamba",))]
+    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [
+        1,
+        2,
+    ]
 
 
 def test_hisparse_indexer_tier_is_single_copy_under_tp():
