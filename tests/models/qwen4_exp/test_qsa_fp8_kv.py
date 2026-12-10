@@ -812,9 +812,12 @@ def test_calib_scripts_carry_no_deployment_defaults():
     root = Path(__file__).parents[3]
     launch = (root / "calib" / "calib_launch.sh").read_text(encoding="utf-8")
     merge = (root / "calib" / "qsa_calib_merge.py").read_text(encoding="utf-8")
+    traffic = (root / "calib" / "qsa_calib_traffic.py").read_text(encoding="utf-8")
     for var in ("PORT", "TP", "MODEL_NAME"):
         assert f"${{{var}:-" not in launch, f"{var} must have no default in launch"
     assert "default=4" not in merge and "default=12" not in merge
+    # traffic takes its port and served model name as required arguments
+    assert "if len(sys.argv) != 3" in traffic
 
 
 def _write_qsa_rank_dumps(dir_path, ranks, layers=12):
