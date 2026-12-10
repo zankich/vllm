@@ -19,18 +19,49 @@ from vllm.utils.platform_utils import num_compute_units
 logger = init_logger(__name__)
 
 
+@lru_cache(maxsize=1)
+def _has_native_e4m3() -> bool:
+    return current_platform.has_device_capability(89)
+
+
 @triton.jit
-def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
+def _encode_e4m3(v):
+    """E4M3 byte and its value for v in [2**-9, 448], round-to-nearest-even
+    in integer math, for GPUs without the fp8e4nv type."""
+    bits = v.to(tl.int32, bitcast=True)
+    exp = bits >> 23
+    # Normal (v >= 2**-6): round the mantissa to 3 bits, a carry bumps the
+    # exponent; rebias 127 -> 7.
+    normal = ((bits + 0x7FFFF + ((bits >> 20) & 1)) >> 20) - (120 << 3)
+    # Subnormal: round v * 2**9 = sig * 2**(exp - 141) to an integer.
+    sig = (bits & 0x7FFFFF) | 0x800000
+    shift = 141 - exp
+    sub = (sig + (1 << (shift - 1)) - 1 + ((sig >> shift) & 1)) >> shift
+    code = tl.where(exp >= 121, normal, sub)
+    value = tl.where(
+        code >= 8,
+        ((code + (120 << 3)) << 20).to(tl.float32, bitcast=True),
+        code.to(tl.float32) * 2.0**-9,
+    )
+    return code.to(tl.uint8), value
+
+
+@triton.jit
+def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr, NATIVE_E4M3: tl.constexpr = True):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
     abs_x = tl.abs(groups)
     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(
-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
-    ).to(tl.uint8)
+    clamped = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0)
+    if NATIVE_E4M3:
+        scale = clamped.to(tl.float8e4nv)
+        scale_byte = scale.to(tl.uint8, bitcast=True)
+        scale_value = scale.to(tl.float32)
+    else:
+        scale_byte, scale_value = _encode_e4m3(clamped)
+    scale_bytes = tl.where(amax < float("inf"), scale_byte, 0x7F).to(tl.uint8)
     # Scaled midpoints and alternating comparisons give round-to-nearest-even
     # without division rounding a value to the wrong side of a tie.
-    s = scale.to(tl.float32)[:, None]
+    s = scale_value[:, None]
     code = (
         (abs_x > 0.25 * s).to(tl.int32)
         + (abs_x >= 0.75 * s).to(tl.int32)
@@ -60,6 +91,7 @@ def _store_nvfp4_kernel(
     num_blocks,
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -81,7 +113,7 @@ def _store_nvfp4_kernel(
         + (slot % PAGE_SIZE) * stride_token
         + head * stride_head
     )
-    _store_qat_row(dst, x, HEAD_DIM)
+    _store_qat_row(dst, x, HEAD_DIM, NATIVE_E4M3)
 
 
 def qsa_store_nvfp4_cache(
@@ -99,6 +131,7 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
+        NATIVE_E4M3=_has_native_e4m3(),
         num_warps=4,
     )
 

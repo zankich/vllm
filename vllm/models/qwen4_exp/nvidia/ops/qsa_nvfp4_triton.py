@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton QSA attention with the NVFP4 KV cache, used on SM11x-12x. The cache
-layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale
-per 16 values."""
+"""Triton QSA attention with the NVFP4 KV cache, used on SM8x below SM89 and
+on SM11x-12x. The cache layout is from `qsa_nvfp4._store_qat_row`: packed E2M1,
+then one E4M3 scale per 16 values."""
 
 import functools
 
@@ -48,7 +48,24 @@ def _e2m1_to_fp16(packed):
 
 
 @triton.jit
-def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
+def _e2m1_nibble_to_fp16(n):
+    """fp16 of E2M1 codes in int32 `n`, in integer math below sm_100."""
+    mag = n & 7
+    bits = tl.where(mag < 2, mag * 0x3800, (((mag >> 1) + 14) << 10) | (mag & 1) << 9)
+    return (bits | (n & 8) << 12).to(tl.int16).to(tl.float16, bitcast=True)
+
+
+@triton.jit
+def _e4m3_byte_to_fp16(b):
+    """fp16 of E4M3 bytes in int32 `b` below sm_89: the bits shifted into
+    place give x * 2**-8, exact for every finite code; 0x7F stays NaN."""
+    bits = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
+    x = bits.to(tl.int16).to(tl.float16, bitcast=True) * 256.0
+    return tl.where((b & 0x7F) == 0x7F, float("nan"), x)
+
+
+@triton.jit
+def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr, NATIVE_CVT: tl.constexpr):
     """Even- and odd-dim FP16 halves of the `_store_qat_row` rows at `rows`,
     zeros where not `valid`. E2M1 times E4M3 is exact in FP16."""
     pairs = tl.arange(0, HEAD_DIM // 2)
@@ -58,14 +75,21 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
         rows[:, None] + HEAD_DIM // 2 + tl.arange(0, HEAD_DIM // 16)[None, :],
         mask=valid[:, None],
         other=0,
-    ).to(tl.float8e4nv, bitcast=True)
+    )
+    if NATIVE_CVT:
+        scales = scales.to(tl.float8e4nv, bitcast=True).to(tl.float16)
+    else:
+        scales = _e4m3_byte_to_fp16(scales.to(tl.int32))
     scales = tl.reshape(
-        tl.broadcast_to(
-            scales.to(tl.float16)[:, :, None], (rows.shape[0], HEAD_DIM // 16, 8)
-        ),
+        tl.broadcast_to(scales[:, :, None], (rows.shape[0], HEAD_DIM // 16, 8)),
         (rows.shape[0], HEAD_DIM // 2),
     )
-    even, odd = _e2m1_to_fp16(packed)
+    if NATIVE_CVT:
+        even, odd = _e2m1_to_fp16(packed)
+    else:
+        nibbles = packed.to(tl.int32)
+        even = _e2m1_nibble_to_fp16(nibbles & 15)
+        odd = _e2m1_nibble_to_fp16(nibbles >> 4)
     return even * scales, odd * scales
 
 
@@ -112,6 +136,7 @@ def _qsa_nvfp4_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NATIVE_CVT: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     """Split-K sparse GQA over an NVFP4 cache in even/odd-dim halves: scores =
@@ -180,9 +205,11 @@ def _qsa_nvfp4_splitk_kernel(
             tl.maximum(physical_page, 0).to(tl.int64) * stride_kv_block
             + (safe_token % PAGE_SIZE) * stride_kv_token
         )
-        key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
+        key_even, key_odd = _load_qat_rows(
+            k_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_CVT
+        )
         value_even, value_odd = _load_qat_rows(
-            v_head_ptr + token_offset, valid, HEAD_DIM
+            v_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_CVT
         )
         scores = tl.dot(query_even, key_even.T) + tl.dot(query_odd, key_odd.T)
         scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
@@ -344,6 +371,7 @@ def _launch(
         NUM_SPLITS=NUM_SPLITS,
         BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
         BLOCK_N=BLOCK_N,
+        NATIVE_CVT=current_platform.has_device_capability(100),
         num_warps=_NUM_WARPS,
         num_stages=2,
         maxnreg=_SPLIT_MAX_REGISTERS if NUM_SPLITS > 1 else None,
@@ -368,6 +396,12 @@ def _launch(
             num_stages=1,
             launch_pdl=use_pdl,
         )
+
+
+def uses_qsa_nvfp4_triton() -> bool:
+    """SM8x below SM89 has no FlashInfer NVFP4 kernel; SM11x-12x has no PrimTS."""
+    has_capability = current_platform.has_device_capability
+    return has_capability(110) or not has_capability(89)
 
 
 def qsa_nvfp4_triton(
@@ -456,5 +490,6 @@ def warmup_qsa_nvfp4_triton(
 
 __all__ = [
     "qsa_nvfp4_triton",
+    "uses_qsa_nvfp4_triton",
     "warmup_qsa_nvfp4_triton",
 ]

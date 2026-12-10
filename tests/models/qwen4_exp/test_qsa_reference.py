@@ -25,9 +25,13 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
-from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4_triton as qsa_nvfp4_triton_ops
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
+    qsa_nvfp4_triton,
+    uses_qsa_nvfp4_triton,
+)
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
@@ -46,17 +50,13 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
-)
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 requires_triton_nvfp4 = pytest.mark.skipif(
-    not current_platform.has_device_capability(110),
-    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
+    not current_platform.is_cuda() or not uses_qsa_nvfp4_triton(),
+    reason="QSA uses the Triton NVFP4 kernel below SM89 and on SM11x-12x only",
 )
 
 
@@ -447,7 +447,6 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
-@requires_sm89
 def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     """Compare written cache bytes with independent QAT quantization."""
     device = torch.device("cuda")
@@ -498,6 +497,48 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
+@triton.jit
+def _nvfp4_integer_cvt_kernel(v, code, value, scale, decoded, N):
+    offsets = tl.arange(0, 1024)
+    mask = offsets < N
+    c, x = qsa_nvfp4_ops._encode_e4m3(tl.load(v + offsets, mask=mask, other=1.0))
+    tl.store(code + offsets, c, mask=mask)
+    tl.store(value + offsets, x, mask=mask)
+    b = tl.arange(0, 256)
+    tl.store(scale + b, qsa_nvfp4_triton_ops._e4m3_byte_to_fp16(b))
+    n = tl.arange(0, 16)
+    tl.store(decoded + n, qsa_nvfp4_triton_ops._e2m1_nibble_to_fp16(n))
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_integer_conversions_match_torch() -> None:
+    """The integer E4M3 and E2M1 conversions used below SM89 match torch's
+    round-to-nearest-even casts at every code, tie and neighbor."""
+    grid = torch.arange(1, 127, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    ties = (grid[:-1] + grid[1:]) / 2
+    v = torch.cat((grid, ties, ties.nextafter(grid[:-1]), ties.nextafter(grid[1:])))
+    v = torch.cat((v, torch.tensor([2**-9, 448.0]))).cuda()
+    code = torch.empty(v.shape, dtype=torch.uint8, device="cuda")
+    value = torch.empty_like(v)
+    scale = torch.empty(256, dtype=torch.float16, device="cuda")
+    decoded = torch.empty(16, dtype=torch.float16, device="cuda")
+    _nvfp4_integer_cvt_kernel[(1,)](v, code, value, scale, decoded, len(v))
+    expected = v.to(torch.float8_e4m3fn)
+    assert torch.equal(code, expected.view(torch.uint8))
+    assert torch.equal(value, expected.float())
+    # Bitwise, so signed zeros count; NaN codes only need to stay NaN.
+    reference = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    reference = reference.half().cuda()
+    assert torch.equal(scale.isnan(), reference.isnan())
+    finite = ~reference.isnan()
+    assert torch.equal(
+        scale[finite].view(torch.int16), reference[finite].view(torch.int16)
+    )
+    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    e2m1 = torch.cat((e2m1, -e2m1)).half().cuda()
+    assert torch.equal(decoded.view(torch.int16), e2m1.view(torch.int16))
+
+
 def _dequantize_nvfp4(cache):
     data, scales = cache.split([128, 16], dim=-1)
     codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
@@ -530,24 +571,28 @@ def nvfp4_reader_inputs():
     )
     logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
     packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
-    workspace = torch.zeros(
-        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
-            max_num_batched_tokens=8,
-            max_num_seqs=2,
-            max_decode_query_len=5,
-            capture_sizes=[8],
-            num_heads=4,
-            num_kv_heads=2,
-            head_dim=256,
-            page_size=16,
-            max_seq_len=48,
-            block_topk=4,
-            compress_ratio=4,
+    # PrimTS sizing launches a thread-block cluster, which only its SM100
+    # consumers need; the Triton reader takes no workspace.
+    workspace = None
+    if current_platform.is_device_capability_family(100):
+        workspace = torch.zeros(
+            qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+                max_num_batched_tokens=8,
+                max_num_seqs=2,
+                max_decode_query_len=5,
+                capture_sizes=[8],
+                num_heads=4,
+                num_kv_heads=2,
+                head_dim=256,
+                page_size=16,
+                max_seq_len=48,
+                block_topk=4,
+                compress_ratio=4,
+                device=k.device,
+            ),
+            dtype=torch.uint8,
             device=k.device,
-        ),
-        dtype=torch.uint8,
-        device=k.device,
-    )
+        )
     return dict(
         workspace=workspace,
         q=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
@@ -789,12 +834,19 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
 
 @pytest.fixture
 def nvfp4_owner(tmp_path, dist_init):
-    if current_platform.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-        (10, 7),
-    ) and not current_platform.has_device_capability(110):
-        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM11x-12x")
+    if (
+        current_platform.get_device_capability()
+        not in (
+            (10, 0),
+            (10, 3),
+            (10, 7),
+        )
+        and not uses_qsa_nvfp4_triton()
+    ):
+        pytest.skip(
+            "The QSA owner serves NVFP4 below SM89, on SM100, SM103, SM107 "
+            "or on SM11x-12x"
+        )
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 
