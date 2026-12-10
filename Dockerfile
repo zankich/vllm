@@ -120,14 +120,14 @@ print("p2p fully-connected probe:", p2p_probe)
 assert p2p_probe, "is_p2p_fully_connected missing from vllm/platforms/cuda.py"
 
 # flashinfer must stay at upstream's pin, the version the SM8
-# large-head fp8 probe is recorded against.
+# large-head fp8 probe runs against once GPU verification is done.
 import importlib.metadata as md
 fi_version = md.version("flashinfer-python")
 print("flashinfer-python:", fi_version)
 assert fi_version == "0.7.6.post1", (
     f"flashinfer-python {fi_version} != 0.7.6.post1, the version "
     "upstream pins in requirements/cuda.txt. The SM8 large-head fp8 "
-    "probe is recorded against it."
+    "probe against it is pending GPU verification."
 )
 
 # fork version stamp: the image must report the fork version, not
