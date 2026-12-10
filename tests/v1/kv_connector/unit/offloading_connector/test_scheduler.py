@@ -2433,6 +2433,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
         ("promoted", [None, None, 124_928]),
         ("promotion_failed", [None, None, 0]),
         ("store_pending", [None, 0]),
+        ("partial_tail_disabled", [None, 0]),
     ],
 )
 def test_restore_defers_while_full_attention_chunks_are_promoting(outcome, expected):
@@ -2440,7 +2441,8 @@ def test_restore_defers_while_full_attention_chunks_are_promoting(outcome, expec
     124,928, as a prefill with an internal checkpoint stores it. Its 78
     full-attention chunks sit in a secondary tier. The restore waits for their
     promotion, then reaches the tail; a pending GPU-to-CPU store still does not
-    defer, and a failed promotion ends the wait."""
+    defer, a failed promotion ends the wait, and without partial tails a
+    promotion cannot change the result, so it does not defer."""
     block_size, num_tokens, tail = 1600, 124_935, 124_928
     vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
     vllm_config.cache_config.block_size = block_size
@@ -2470,16 +2472,18 @@ def test_restore_defers_while_full_attention_chunks_are_promoting(outcome, expec
             ),
         ],
     )
-    kv_cache_config.cache_hit_alignment_tokens = 16
+    partial_tail = outcome != "partial_tail_disabled"
+    kv_cache_config.cache_hit_alignment_tokens = 16 if partial_tail else block_size
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
-    assert scheduler.config.supports_partial_tail
+    assert scheduler.config.supports_partial_tail is partial_tail
     request = create_request(num_tokens=num_tokens, block_size=16)
     scheduler.on_new_request(request)
     req_status = scheduler._req_status[request.request_id]
     req_status.update_offload_keys()
     stored = set(req_status.group_states[0].offload_keys[: num_tokens // block_size])
-    stored.update(req_status.register_boundary_key(g, tail) for g in (0, 1))
+    if partial_tail:
+        stored.update(req_status.register_boundary_key(g, tail) for g in (0, 1))
 
     step = 0
 

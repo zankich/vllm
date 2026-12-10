@@ -626,7 +626,7 @@ class OffloadingConnectorScheduler:
         while lookup_groups:
             looked_up_sliding_window: bool = False
             full_attention_deferred = False
-            deferred_full_attention_keys: list[OffloadKey] = []
+            deferred_full_attention_keys: list[list[OffloadKey]] = []
             looked_up_full_attention = False
             groups_iter = iter(lookup_groups)
             lookup_groups = ()
@@ -692,7 +692,7 @@ class OffloadingConnectorScheduler:
                     )
                     full_attention_deferred |= num_hit_chunks is None
                     if num_hit_chunks is None:
-                        deferred_full_attention_keys += offload_keys
+                        deferred_full_attention_keys.append(offload_keys)
                     group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (
                         num_hit_chunks or 0
                     )
@@ -719,10 +719,9 @@ class OffloadingConnectorScheduler:
                         sliding_window_size_in_chunks is not None
                         and self.config.supports_partial_tail
                         and any(
-                            map(
-                                self.manager.is_promotion_pending,
-                                deferred_full_attention_keys,
-                            )
+                            self.manager.is_promotion_pending(key)
+                            for keys in deferred_full_attention_keys
+                            for key in keys
                         )
                     ):
                         return None, full_attention_hit_boundary
