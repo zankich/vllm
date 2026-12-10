@@ -244,22 +244,19 @@ def _init_kv_cache_quant(
                 cast(CompressedTensorsConfig, quant_method.quant_config).kv_cache_scheme
                 is not None
             )
-            if _scheme_calibrated:
-                # Below SM89, e5m2 is the only fp8 KV flavor triton can
-                # compile, so the Triton backend allows it even for
-                # checkpoints with a calibrated kv_cache_scheme: the static
-                # scales were calibrated for e4m3 semantics, and e5m2 storage
-                # adds mantissa noise (2-bit vs 3-bit) but no range risk.
-                from vllm.platforms import current_platform as _cp
-
-                if (
-                    not _cp.is_cuda()
-                    or _cp.has_device_capability(89)
-                    or layer.attn_backend.get_name() != "TRITON_ATTN"
-                ):
-                    raise ValueError(
-                        "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
-                    )
+            # Below SM89, e5m2 is the only fp8 KV flavor triton can compile,
+            # so the Triton backend allows it even for checkpoints with a
+            # calibrated kv_cache_scheme: the static scales were calibrated
+            # for e4m3 semantics, and e5m2 storage adds mantissa noise
+            # (2-bit vs 3-bit) but no range risk.
+            if _scheme_calibrated and (
+                not current_platform.is_cuda()
+                or current_platform.has_device_capability(89)
+                or layer.attn_backend.get_name() != "TRITON_ATTN"
+            ):
+                raise ValueError(
+                    "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
+                )
         # If quantization is enabled, we make "k_scale" and "v_scale"
         # parameters so that it can be loaded from the model checkpoint.
         # The k/v_scale will then be converted back to native float32

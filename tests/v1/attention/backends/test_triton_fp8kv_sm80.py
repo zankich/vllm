@@ -433,7 +433,7 @@ def _run_kv_cache_quant_init(cap, backend=None, platform=None):
         if platform is None:
             attn_mod._init_kv_cache_quant(layer, SimpleNamespace(), "layer.0")
         else:
-            with patch("vllm.platforms.current_platform", platform):
+            with patch.object(attn_mod, "current_platform", platform):
                 attn_mod._init_kv_cache_quant(layer, SimpleNamespace(), "layer.0")
 
 
