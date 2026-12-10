@@ -1315,7 +1315,7 @@ def _parse_clip_env(name: str) -> float:
     return value
 
 
-_qsa_clip_on = bool(os.environ.get(_QSA_CLIP_ENV, "").strip())
+_qsa_clip_on = os.environ.get(_QSA_CLIP_ENV, "").strip() not in ("", "0")
 _qsa_clip_interval = _parse_clip_env(_QSA_CLIP_READER_ENV)
 _qsa_clip_counters: dict[str, torch.Tensor] = {}
 _qsa_clip_reader_started = False

@@ -706,6 +706,18 @@ def test_clip_count_env_enables_drain_reader_env_separate(monkeypatch):
     assert not qsa_mod._qsa_clip_counting_enabled()
 
 
+def test_clip_count_env_zero_or_empty_is_off(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv("VLLM_QSA_KV_CLIP_READER", raising=False)
+    for raw in ("0", " 0 ", ""):
+        monkeypatch.setenv("VLLM_QSA_KV_CLIP_COUNT", raw)
+        importlib.reload(qsa_mod)
+        assert not qsa_mod._qsa_clip_counting_enabled(), raw
+    monkeypatch.delenv("VLLM_QSA_KV_CLIP_COUNT")
+    importlib.reload(qsa_mod)  # restore
+
+
 # --- calibration merge script ---------------------------------------------------
 
 
