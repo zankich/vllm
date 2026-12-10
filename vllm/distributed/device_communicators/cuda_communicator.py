@@ -54,11 +54,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         # Match the group prefix so ETP does not enable TP-only backends.
-        # Single-node expert-parallel groups are also admitted so decode's
-        # small MoE combine all-reduces take the one-shot IPC path instead
-        # of the NCCL latency floor; CUDA IPC buffers cannot cross nodes,
-        # so a group whose rank span crosses a node boundary stays out.
-        ep_group_admitted = self.is_ep_communicator and self._ranks_span_one_node()
+        # Single-node expert-parallel groups on CUDA are also admitted so
+        # decode's small MoE combine all-reduces take the one-shot IPC path
+        # instead of the NCCL latency floor; CUDA IPC buffers cannot cross
+        # nodes, so a group whose rank span crosses a node boundary stays out.
+        ep_group_admitted = (
+            current_platform.is_cuda()
+            and self.is_ep_communicator
+            and self._ranks_span_one_node()
+        )
         if unique_name.split(":")[0] != "tp" and not ep_group_admitted:
             # custom allreduce or torch symm mem can be used only by tp/ep
             use_custom_allreduce = False

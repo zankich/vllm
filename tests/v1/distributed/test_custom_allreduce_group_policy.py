@@ -6,7 +6,7 @@
 would not register IPC buffers. The exact-prefix match also excluded the
 expert-parallel group, whose decode-time MoE combine all-reduces pay the
 NCCL latency floor on PCIe-only boxes. This tree also admits single-node
-'ep' groups, scoped to CustomAllreduce: symm mem, FlashInfer and AITER
+'ep' groups on CUDA, scoped to CustomAllreduce: symm mem, FlashInfer and AITER
 stay TP-only, and the dispatch chain still falls through to PYNCCL on
 any size or dtype gate, so large EP combines keep the ring path.
 """
@@ -80,6 +80,17 @@ class _FakeCustomAllreduce:
         return inp
 
 
+class _Platform:
+    def __init__(self, cuda: bool):
+        self._cuda = cuda
+
+    def is_cuda(self):
+        return self._cuda
+
+    def is_rocm(self):
+        return not self._cuda
+
+
 _LAZY_COMMUNICATORS = (
     "custom_all_reduce.CustomAllreduce",
     "symm_mem.SymmMemCommunicator",
@@ -90,7 +101,8 @@ _LAZY_COMMUNICATORS = (
 )
 
 
-def _build(monkeypatch, unique_name, ranks, world=None, ca_cls=_FakeComm):
+def _build(monkeypatch, unique_name, ranks, world=None, ca_cls=_FakeComm, cuda=True):
+    monkeypatch.setattr(cc_mod, "current_platform", _Platform(cuda))
     for name in _LAZY_COMMUNICATORS:
         module, cls = name.rsplit(".", 1)
         monkeypatch.setattr(
@@ -148,6 +160,15 @@ def test_multi_node_ep_group_rejected(monkeypatch):
         comm = _build(monkeypatch, "ep:0", [0, 1, 4, 5], world=8)
     assert comm.use_custom_allreduce is False
     assert comm.ca_comm is None
+
+
+def test_rocm_ep_group_not_admitted(monkeypatch):
+    # ROCm EP groups keep the TP-only policy, so neither CustomAllreduce
+    # nor QuickAllReduce registers IPC buffers for them.
+    comm = _build(monkeypatch, "ep:0", [0, 1, 2, 3], cuda=False)
+    assert comm.use_custom_allreduce is False
+    assert comm.ca_comm is None
+    assert comm.qr_comm is None
 
 
 def test_ep_admission_scoped_to_custom_allreduce(monkeypatch):
