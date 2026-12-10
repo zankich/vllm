@@ -58,8 +58,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # decode's small MoE combine all-reduces take the one-shot IPC path
         # instead of the NCCL latency floor; CUDA IPC buffers cannot cross
         # nodes, so a group whose rank span crosses a node boundary stays out.
+        # Under batch invariance EP groups keep upstream's NCCL path.
         ep_group_admitted = (
             current_platform.is_cuda()
+            and not envs.VLLM_BATCH_INVARIANT
             and self.is_ep_communicator
             and self._ranks_span_one_node()
         )
@@ -484,15 +486,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
             ca_comm is not None
             and not ca_comm.disabled
             and ca_comm.should_custom_ar(input_)
-            # should_custom_ar's batch-invariant branch accepts every size,
-            # a path written for NVLink meshes; the P2P-widened EP admission
-            # covers decode's small combines, so the size gate keeps binding
-            # and large combines stay on the PYNCCL ring.
-            and not (
-                self.is_ep_communicator
-                and envs.VLLM_BATCH_INVARIANT
-                and input_.nbytes >= ca_comm.max_size
-            )
         ):
             out = ca_comm.custom_all_reduce(input_)
             assert out is not None

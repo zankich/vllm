@@ -14,7 +14,6 @@ any size or dtype gate, so large EP combines keep the ring path.
 import pytest
 import torch
 
-import vllm.envs as envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed.device_communicators import cuda_communicator as cc_mod
@@ -43,43 +42,6 @@ class _FakeComm:
         return inp
 
 
-class _FakePynccl:
-    marker = object()
-
-    def __init__(self, *args, **kwargs):
-        self.disabled = False
-        self.world_size = 4
-
-    def all_reduce(self, inp):
-        return _FakePynccl.marker
-
-
-class _FakeCustomAllreduce:
-    """Answers dispatch like the real CustomAllreduce on a four-GPU mesh
-    that is fully connected through P2P rather than NVLink: should_custom_ar
-    follows the stock rule, including the batch-invariant branch that
-    accepts every size when VLLM_BATCH_INVARIANT is set."""
-
-    def __init__(self, *args, **kwargs):
-        self.disabled = False
-        self.world_size = 4
-        self.max_size = 8192 * 1024
-        self.batch_invariant = envs.VLLM_BATCH_INVARIANT
-        self.custom_calls = 0
-
-    def should_custom_ar(self, inp):
-        if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-            return False
-        if inp.nbytes % 16 != 0:
-            return False
-        # world_size 4, fully connected via the P2P-widened probe
-        return self.batch_invariant or inp.nbytes < self.max_size
-
-    def custom_all_reduce(self, inp):
-        self.custom_calls += 1
-        return inp
-
-
 class _Platform:
     def __init__(self, cuda: bool):
         self._cuda = cuda
@@ -101,16 +63,16 @@ _LAZY_COMMUNICATORS = (
 )
 
 
-def _build(monkeypatch, unique_name, ranks, world=None, ca_cls=_FakeComm, cuda=True):
+def _build(monkeypatch, unique_name, ranks, world=None, cuda=True):
     monkeypatch.setattr(cc_mod, "current_platform", _Platform(cuda))
     for name in _LAZY_COMMUNICATORS:
         module, cls = name.rsplit(".", 1)
         monkeypatch.setattr(
-            f"vllm.distributed.device_communicators.{module}.{cls}", ca_cls
+            f"vllm.distributed.device_communicators.{module}.{cls}", _FakeComm
         )
     monkeypatch.setattr(
         "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
-        _FakePynccl,
+        _FakeComm,
     )
     return cc_mod.CudaCommunicator(
         cpu_group=_FakeGroup(len(ranks)),
@@ -186,19 +148,11 @@ def test_ep_admission_scoped_to_custom_allreduce(monkeypatch):
     assert comm.aiter_ar_comm is None
 
 
-def test_batch_invariant_ep_not_every_size(monkeypatch):
-    # On a four-GPU PCIe mesh the fully-connected probe passes through
-    # P2P, and under VLLM_BATCH_INVARIANT should_custom_ar alone would
-    # accept every size; the communicator's EP size gate keeps the large
-    # combines on the PYNCCL ring.
+def test_batch_invariant_ep_group_not_admitted(monkeypatch):
+    # Under batch invariance an EP group keeps upstream's NCCL path, so no
+    # backend switch depends on the all-reduce size; TP admission stands.
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    comm = _build(monkeypatch, "ep:0", [0, 1, 2, 3], ca_cls=_FakeCustomAllreduce)
-    assert comm.ca_comm is not None
-    small = torch.empty(16 * 1024, dtype=torch.bfloat16)
-    large = torch.empty(comm.ca_comm.max_size * 2, dtype=torch.bfloat16)
-    # the stock gate alone would take the large tensor through custom AR
-    assert comm.ca_comm.should_custom_ar(large) is True
-    assert comm.all_reduce(small) is small
-    assert comm.ca_comm.custom_calls == 1
-    assert comm.all_reduce(large) is _FakePynccl.marker
-    assert comm.ca_comm.custom_calls == 1
+    comm = _build(monkeypatch, "ep:0", [0, 1, 2, 3])
+    assert comm.use_custom_allreduce is False
+    assert comm.ca_comm is None
+    assert _build(monkeypatch, "tp:0", [0, 1, 2, 3]).ca_comm is not None
