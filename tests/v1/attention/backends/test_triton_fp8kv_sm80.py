@@ -482,10 +482,10 @@ class _KernelCapture:
         return launch
 
 
-def _launch_prefill_below_sm90(
+def _launch_prefill_below_sm89(
     kv_dtype: torch.dtype, head_size: int, cap: int = 80
 ) -> dict:
-    """Run one prefill through unified_attention on a mocked sub-SM90 CUDA
+    """Run one prefill through unified_attention on a mocked sub-SM89 CUDA
     platform and return the kwargs the kernel launch received."""
     from vllm.v1.attention.ops import triton_unified_attention as tua
 
@@ -525,32 +525,32 @@ def _launch_prefill_below_sm90(
     return capture.kwargs
 
 
-def test_non_fp8_prefill_below_sm90_keeps_default_launch_stages():
+def test_non_fp8_prefill_below_sm89_keeps_default_launch_stages():
     """The stage cap and tile halving are the fp8-KV large-head shared-memory
-    workaround; a bf16 sub-SM90 prefill must stay on stock launch behavior
+    workaround; a bf16 sub-SM89 prefill must stay on stock launch behavior
     (Triton's default num_stages, default prefill tile)."""
-    kwargs = _launch_prefill_below_sm90(torch.bfloat16, head_size=128)
+    kwargs = _launch_prefill_below_sm89(torch.bfloat16, head_size=128)
     assert "num_stages" not in kwargs
     assert kwargs["TILE_SIZE"] == 32
 
-    kwargs = _launch_prefill_below_sm90(torch.bfloat16, head_size=512)
+    kwargs = _launch_prefill_below_sm89(torch.bfloat16, head_size=512)
     assert "num_stages" not in kwargs
     assert kwargs["TILE_SIZE"] == 32
 
 
-def test_fp8_prefill_below_sm90_caps_launch_stages():
+def test_fp8_prefill_below_sm89_caps_launch_stages():
     """Small-head fp8 KV fits smem with the stock tile, but still launches
-    with num_stages=1 below SM90."""
-    kwargs = _launch_prefill_below_sm90(torch.float8_e5m2, head_size=128)
+    with num_stages=1 below SM89."""
+    kwargs = _launch_prefill_below_sm89(torch.float8_e5m2, head_size=128)
     assert kwargs.get("num_stages") == 1
     assert kwargs["TILE_SIZE"] == 32
 
 
-def test_fp8_large_head_prefill_below_sm90_keeps_stage_cap():
-    """fp8 KV with a large head on sub-SM90 launches with num_stages=1 and
+def test_fp8_large_head_prefill_below_sm89_keeps_stage_cap():
+    """fp8 KV with a large head on sub-SM89 launches with num_stages=1 and
     the halved prefill tile: the stock tile/stage combination needs
     114944 B of shared memory against the 101376 B SM80/86 limit."""
-    kwargs = _launch_prefill_below_sm90(torch.float8_e5m2, head_size=512)
+    kwargs = _launch_prefill_below_sm89(torch.float8_e5m2, head_size=512)
     assert kwargs.get("num_stages") == 1
     assert kwargs["TILE_SIZE"] == 16
 
@@ -559,7 +559,7 @@ def test_fp8_large_head_prefill_below_sm90_keeps_stage_cap():
 def test_fp8_prefill_on_sm89_keeps_default_launch(head_size):
     """SM89 compiles e4m3 natively and keeps upstream's launch: the stage
     cap and tile halving apply only below SM89."""
-    kwargs = _launch_prefill_below_sm90(
+    kwargs = _launch_prefill_below_sm89(
         torch.float8_e4m3fn, head_size=head_size, cap=89
     )
     assert "num_stages" not in kwargs
