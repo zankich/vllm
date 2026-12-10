@@ -2426,6 +2426,84 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     ) == (expected_hit, True)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ("promoted", [None, None, 124_928]),
+        ("promotion_failed", [None, None, 0]),
+        ("store_pending", [None, 0]),
+    ],
+)
+def test_restore_defers_while_full_attention_chunks_are_promoting(outcome, expected):
+    """A 124,935-token prompt whose only recurrent state is the partial tail at
+    124,928, as a prefill with an internal checkpoint stores it. Its 78
+    full-attention chunks sit in a secondary tier. The restore waits for their
+    promotion, then reaches the tail; a pending GPU-to-CPU store still does not
+    defer, and a failed promotion ends the wait."""
+    block_size, num_tokens, tail = 1600, 124_935, 124_928
+    vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
+    vllm_config.cache_config.block_size = block_size
+    vllm_config.cache_config.prefix_match_unit = 16
+    vllm_config.model_config.max_model_len = 262_144
+    kv_cache_config = KVCacheConfig(
+        num_blocks=400,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full_layer"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            make_kv_cache_group(
+                ["mamba_layer"],
+                mamba_layer(
+                    block_size=block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    kv_cache_config.cache_hit_alignment_tokens = 16
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert scheduler.config.supports_partial_tail
+    request = create_request(num_tokens=num_tokens, block_size=16)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    req_status.update_offload_keys()
+    stored = set(req_status.group_states[0].offload_keys[: num_tokens // block_size])
+    stored.update(req_status.register_boundary_key(g, tail) for g in (0, 1))
+
+    step = 0
+
+    def lookup(key, req_context):
+        if step == 0:
+            return LookupResult.RETRY
+        if key not in stored:
+            return LookupResult.MISS
+        if step == 1:
+            return LookupResult.HIT_PENDING
+        return LookupResult.HIT if outcome == "promoted" else LookupResult.MISS
+
+    _as_mock(scheduler.manager.lookup).side_effect = lookup
+    scheduler.manager.is_promotion_pending = lambda key: (  # type: ignore[method-assign]
+        step == 1 and key in stored and outcome != "store_pending"
+    )
+
+    hits: list[int | None] = []
+    while not hits or hits[-1] is None:
+        hits.append(scheduler.get_num_new_matched_tokens(request, 0)[0])
+        step += 1
+    assert hits == expected
+
+
 def test_partial_lookup_after_recurrent_group_tightens_hit():
     """A recurrent miss tightens the complete hit before partial-tail lookup."""
     scheduler = _make_partial_tail_scheduler()

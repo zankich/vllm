@@ -13,8 +13,8 @@ Key Design Principles:
    directly; all data flows through the CPU primary tier
 3. Staged promotion — Chunks in secondary tiers must be promoted to the
    primary tier before GPU can access them
-4. Transparent retry mechanism — Return None from lookup() to signal
-   "data is being promoted, try later"
+4. Transparent retry mechanism — lookup() returns HIT_PENDING for a chunk
+   being promoted, and is_promotion_pending() tells it from a pending store
 5. ref_cnt as eviction protection — primary.prepare_read() increments ref_cnt,
    protecting chunks from eviction until complete_read() is called
 """
@@ -360,6 +360,8 @@ class TieringOffloadingManager(OffloadingManager):
         # Outer key: tier index. Inner key: req_context.req_id — the same ReqContext
         # object is reused for all chunk lookups of a given request per engine step.
         self._pending_load_submissions: dict[int, dict[str, PendingPromotion]] = {}
+        # Keys whose promotion is queued or in flight.
+        self._promoting_keys: set[OffloadKey] = set()
 
         # Gate for once-per-step execution of _maybe_process_finished_jobs().
         # Reset at the end of each step in on_schedule_end().
@@ -576,6 +578,7 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
         transfer_job = job_metadata.transfer_job
+        self._promoting_keys.difference_update(transfer_job.keys)
         successful_keys = completed_job.successful_keys
         failed_keys: Collection[OffloadKey]
         if completed_job.success:
@@ -762,8 +765,9 @@ class TieringOffloadingManager(OffloadingManager):
         Returns:
             HIT       — chunk is ready in the primary tier.
             HIT_PENDING — chunk found but not yet readable (write
-                        in-flight on the primary tier).
-            RETRY     — promotion started or a secondary tier is busy.
+                        in-flight on the primary tier, including a
+                        promotion this lookup started).
+            RETRY     — a secondary tier is busy.
             MISS      — chunk not found in any tier, primary is full
                         and cannot accept a promotion, or promotions are
                         held after a cache reset (see reset_cache()).
@@ -830,6 +834,10 @@ class TieringOffloadingManager(OffloadingManager):
         return LookupResult.MISS
 
     @override
+    def is_promotion_pending(self, key: OffloadKey) -> bool:
+        return key in self._promoting_keys
+
+    @override
     def get_load_source(
         self, key: OffloadKey, req_context: ReqContext
     ) -> CacheHitSource:
@@ -879,6 +887,7 @@ class TieringOffloadingManager(OffloadingManager):
         source = self.secondary_tiers[tier_idx].cache_hit_source
         for promoted_key in primary_write_result.keys_to_store:
             load_sources[promoted_key] = source
+        self._promoting_keys.update(primary_write_result.keys_to_store)
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
         tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
@@ -1345,6 +1354,7 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._promoting_keys.clear()
         self._request_load_sources.clear()
         self._metrics.assert_idle()
 

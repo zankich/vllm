@@ -739,6 +739,40 @@ class TestTieringOffloadingManager:
             expected_source_keys
         )
 
+    @pytest.mark.parametrize("success", [True, False])
+    def test_promotion_pending_until_promotion_finishes(
+        self, manager_setup, monkeypatch, success
+    ):
+        """A promotion reads HIT_PENDING like a pending store, but only the
+        promotion is promotion-pending, and only until it finishes or fails."""
+        promoted, stored = to_keys(range(2))
+        self.secondary_tier1.chunks[promoted] = True
+        if not success:
+            monkeypatch.setattr(
+                self.secondary_tier1,
+                "submit_load",
+                lambda job: self.secondary_tier1.completed_jobs.append(
+                    JobResult(job_id=job.job_id, success=False)
+                ),
+            )
+        self._start_request()
+        self.manager.prepare_store([stored], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup(stored, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.is_promotion_pending(promoted)
+        assert not self.manager.is_promotion_pending(stored)
+
+        # Submitted, not yet processed.
+        self._simulate_on_schedule_end()
+        assert self.manager.is_promotion_pending(promoted)
+
+        self._simulate_on_schedule_end()
+        assert not self.manager.is_promotion_pending(promoted)
+        assert self.primary_tier.lookup(promoted, _CTX) is (
+            LookupResult.HIT if success else LookupResult.MISS
+        )
+
     def _promote_with_deferred_release(
         self, monkeypatch, chunks, successful_indices=(), preset=False
     ) -> list[threading.Event]:

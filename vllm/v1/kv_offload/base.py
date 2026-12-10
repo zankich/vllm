@@ -375,6 +375,11 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def is_promotion_pending(self, key: OffloadKey) -> bool:
+        """Return whether `key` is HIT_PENDING because it is being promoted
+        from a secondary tier, rather than stored from the GPU."""
+        return False
+
     def get_load_source(
         self, key: OffloadKey, req_context: ReqContext
     ) -> CacheHitSource:
