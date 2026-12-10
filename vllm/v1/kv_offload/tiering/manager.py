@@ -245,6 +245,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     @override
     def shutdown(self) -> None:
         super().shutdown()
+        if self._kv_bytes is not None:
+            self._kv_bytes.release()
+        self._kv_bytes = None
+        self._integrity = None
         self._kv_memoryview.release()
         self._mmap_region.cleanup()
 
