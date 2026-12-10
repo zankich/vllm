@@ -10,6 +10,7 @@ from safetensors.torch import safe_open, save_file
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearKernel,
 )
+from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PackedvLLMParameter,
@@ -25,6 +26,8 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_kernel_parameter,
 )
+from vllm.utils.platform_utils import is_uva_available
+from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 
 @pytest.fixture
@@ -569,3 +572,80 @@ def test_mxfp4_lora_experts_keep_mxfp4_constants() -> None:
         experts.keep_constants(layer)
         kept.append([getattr(experts, name) for name in names])
     assert all(first is second for first, second in zip(*kept))
+
+
+@pytest.mark.parametrize("mutation", ["rebind", "shrink", "in-place", "new-parameter"])
+def test_device_loading_context_reoffloads_repacked_uva_param(
+    mutation: str,
+) -> None:
+    """A UVA-offloaded parameter mutated inside `device_loading_context`
+    must end the context back in host memory with a truthful marker.
+
+    `replace_parameter` keeps the Parameter object and rebinds `.data`
+    when a repack does not fit the old storage, so the offload marker on
+    the object survives a repack whose fresh device tensor replaced the
+    offloaded buffer. The marker alone then reads as "still offloaded"
+    while the parameter stays resident in HBM. Re-offload must also
+    trigger on a `data_ptr` change, a copy into the old storage (same
+    shape, or smaller) must keep the existing pinned buffer, and a
+    brand-new Parameter (marker lost) stays covered by the marker
+    condition.
+
+    A rebind straight to a fresh UVA view is redundantly re-pinned here:
+    a wasted copy with the same result, the same behavior the
+    new-Parameter branch produced before the parameter was kept.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    if not is_uva_available():
+        pytest.skip("needs UVA")
+
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "expert_weight",
+        torch.nn.Parameter(
+            torch.arange(8.0, device="cuda").view(4, 2), requires_grad=False
+        ),
+    )
+    layer.register_parameter(
+        "dense_weight",
+        torch.nn.Parameter(torch.ones(4, 2, device="cuda"), requires_grad=False),
+    )
+    dense_ptr = layer.dense_weight.data_ptr()
+
+    # Offload the way UVAOffloader._maybe_offload_to_cpu does: pinned CPU
+    # storage reached through an accelerator view, marker on the object.
+    expert = layer.expert_weight
+    pinned = expert.data.to("cpu").pin_memory()
+    expert.data = get_accelerator_view_from_cpu_tensor(pinned)
+    expert._vllm_is_uva_offloaded = True
+    uva_ptr = expert.data.data_ptr()
+
+    with device_loading_context(layer, torch.device("cuda")):
+        if mutation == "rebind":
+            repacked = torch.full((2, 8), 7.0, device="cuda")
+        elif mutation == "shrink":
+            repacked = torch.full((2, 2), 3.0, device="cuda")
+        elif mutation == "in-place":
+            repacked = torch.full((4, 2), 9.0, device="cuda")
+        else:
+            repacked = torch.full((4, 2), 5.0, device="cuda")
+        if mutation == "new-parameter":
+            layer.expert_weight = torch.nn.Parameter(repacked, requires_grad=False)
+        else:
+            replace_parameter(layer, "expert_weight", repacked)
+        gpu_ptr = layer.expert_weight.data.data_ptr()
+
+    param = layer.expert_weight
+    assert param._vllm_is_uva_offloaded
+    assert torch.equal(param.data, repacked)
+    if mutation in ("shrink", "in-place"):
+        assert param.data.data_ptr() == uva_ptr
+    else:
+        assert param.data.data_ptr() != gpu_ptr
+        if mutation == "rebind":
+            assert tuple(param.shape) == (2, 8)
+
+    # Parameters that were never offloaded are left alone.
+    assert layer.dense_weight.data_ptr() == dense_ptr
+    assert not hasattr(layer.dense_weight, "_vllm_is_uva_offloaded")
