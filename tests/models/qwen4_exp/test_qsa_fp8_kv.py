@@ -726,12 +726,14 @@ def test_calib_merge_math_and_fail_closed(tmp_path):
     import sys
     from pathlib import Path
 
+    # Each layer's larger absmax sits on a different rank, so only a max
+    # across ranks matches both: neither the first nor the last rank wins.
     for rank in range(2):
         (tmp_path / f"qsa_absmax_rank{rank}.json").write_text(
             json.dumps(
                 {
-                    "l0.attn": {"k_absmax": 3.0 + rank, "v_absmax": 1.0},
-                    "l1.attn": {"k_absmax": 0.5, "v_absmax": 8.0},
+                    "l0.attn": {"k_absmax": 4.0 - rank, "v_absmax": 1.0},
+                    "l1.attn": {"k_absmax": 0.5, "v_absmax": 7.0 + rank},
                 }
             )
         )
