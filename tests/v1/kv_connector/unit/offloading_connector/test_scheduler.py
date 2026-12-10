@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
@@ -40,6 +41,7 @@ from vllm.config import (
     KVTransferConfig,
     ParallelConfig,
     SpeculativeConfig,
+    set_current_vllm_config,
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -2903,6 +2905,89 @@ def test_vanished_load_reported_once_across_polls(request_runner):
     assert next_meta.failed_loads == set()
     # The sent set is not aliased.
     assert meta.failed_loads == {req_id}
+
+
+def test_vanished_load_fails_after_every_rank_reports(request_runner):
+    """Each rank reports a vanished load in finished_recving as well as
+    failed_recving, so with two ranks the aggregator's per-request count
+    surfaces the failure only once the second rank has reported."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        kv_load_failure_policy="fail",
+    )
+    scheduler = runner.scheduler
+
+    def vanished(keys, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.prepare_load = vanished
+    runner.new_request(token_ids=[0] * 3 * block_size)
+    req_id = str(runner.req_id)
+    request = scheduler.requests[req_id]
+    kv_cache_config = scheduler.kv_cache_config
+    second_worker = OffloadingConnector(
+        scheduler.vllm_config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    kv_caches = {}
+    for group in kv_cache_config.kv_cache_groups:
+        spec = uniform_spec(group)
+        assert isinstance(spec, AttentionSpec)
+        for layer_name in group.layer_names:
+            kv_caches[layer_name] = torch.empty(
+                kv_cache_config.num_blocks,
+                2,
+                spec.block_size,
+                spec.num_kv_heads,
+                spec.head_size,
+                dtype=spec.dtype,
+            )
+    with set_current_vllm_config(scheduler.vllm_config):
+        second_worker.register_kv_caches(kv_caches)
+
+    def rank_output(worker, scheduler_output):
+        worker.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+        worker.start_load_kv(runner._dummy_ctx)
+        results = worker.get_transfer_results(scheduler_output.finished_req_ids)
+        worker.clear_connector_metadata()
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(
+                finished_recving=results.finished_recving,
+                failed_recving=results.failed_recving,
+            )
+        )
+
+    aggregator = KVOutputAggregator(2)
+    first_output = scheduler.schedule()
+    assert first_output.kv_connector_metadata.failed_loads == {req_id}
+    rank1_report = rank_output(second_worker, first_output)
+    # Rank 1's report lands a step late: rank 0's alone leaves the count open.
+    partial = aggregator.aggregate(
+        [
+            rank_output(runner.worker_connector, first_output),
+            ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput()),
+        ]
+    )
+    assert partial is not None and partial.kv_connector_output is not None
+    assert partial.kv_connector_output.failed_recving == set()
+    scheduler.update_from_output(first_output, partial)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    second_output = scheduler.schedule()
+    full = aggregator.aggregate(
+        [rank_output(runner.worker_connector, second_output), rank1_report]
+    )
+    assert full is not None and full.kv_connector_output is not None
+    assert full.kv_connector_output.failed_recving == {req_id}
+    engine_outputs = scheduler.update_from_output(second_output, full)
+    assert request.status == RequestStatus.FINISHED_ERROR
+    (output,) = engine_outputs[0].outputs
+    assert output.request_id == req_id
+    assert output.finish_reason == FinishReason.ERROR
 
 
 def _consume_at_most(capacities: Iterable[int]):
