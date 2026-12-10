@@ -1,18 +1,20 @@
 # Build:    mkdir -p forks \
-#             && git diff v0.35.0 v0.35.0z -- vllm/ > forks/v0.35.0z.patch \
-#             && docker build -t 0.35.0z-rc -f Dockerfile .
+#             && git diff a7969e711d0c HEAD -- vllm/ > forks/v0.35.0z-qwen4.patch \
+#             && docker build -t 0.35.0z-qwen4-rc2 -f Dockerfile .
 
-# Step 1: start from upstream vLLM v0.35.0
-FROM vllm/vllm-openai:v0.35.0
+# Step 1: start from the upstream nightly at a7969e711d0c, pinned by
+# commit tag. Its kernels cover sm_86 and sm_120; the fork patches are
+# Python and Triton only, so no extension rebuild is needed.
+FROM vllm/vllm-openai:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4
 
 # Step 2: apply the fork patches. The diff carries vllm/ source
 # changes only. The install path is derived from the vllm package
 # spec, which locates the package without importing it.
-COPY forks/v0.35.0z.patch /tmp/v0.35.0z.patch
+COPY forks/v0.35.0z-qwen4.patch /tmp/v0.35.0z-qwen4.patch
 RUN SITE="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).parent.parent)')" \
     && cd "$SITE" \
-    && patch -p1 --fuzz=0 < /tmp/v0.35.0z.patch \
-    && rm /tmp/v0.35.0z.patch
+    && patch -p1 --fuzz=0 < /tmp/v0.35.0z-qwen4.patch \
+    && rm /tmp/v0.35.0z-qwen4.patch
 
 # Step 3: audio serving deps; the base image already ships
 # libsndfile1, soundfile's system dep. torch 2.14.0 pins
@@ -33,12 +35,12 @@ RUN pip show vllm > /tmp/vllm-before.txt \
     && rm /tmp/vllm-before.txt /tmp/vllm-after.txt
 
 # Step 3.5: stamp the fork version. The base image's build
-# generates vllm/_version.py from the upstream tag via
-# vcs-versioning, so the image reports "0.35.0", and the fork layer
+# generates vllm/_version.py from the upstream commit via
+# vcs-versioning, so the image reports "0.35.0rc1.dev714+ga7969e711", and the fork layer
 # must report the fork version. Only the version string changes:
 # __version_tuple__ and commit_id stay upstream's (the tuple feeds
 # collect_env's per-element checks), and pip's dist metadata stays
-# 0.35.0 deliberately -- the Step 3 resolver pass treats the
+# the base value deliberately: the Step 3 resolver pass treats the
 # installed dist as its input, and a version string that exists
 # nowhere on the index is a resolver-backtrack trap. Assert the
 # base value first so a base-tag drift fails the build instead of
@@ -49,11 +51,11 @@ import pathlib
 
 p = pathlib.Path(importlib.util.find_spec("vllm").origin).parent / "_version.py"
 src = p.read_text(encoding="utf-8")
-old = "__version__ = version = '0.35.0'"
+old = "__version__ = version = '0.35.0rc1.dev714+ga7969e711'"
 assert old in src, f"unexpected _version.py: {src!r}"
-src = src.replace(old, "__version__ = version = '0.35.0z'")
+src = src.replace(old, "__version__ = version = '0.35.0z-qwen4-rc2'")
 p.write_text(src, encoding="utf-8")
-print("stamped: vllm.__version__ = 0.35.0z")
+print("stamped: vllm.__version__ = 0.35.0z-qwen4-rc2")
 PY
 
 # Step 4: verify the fork patches actually landed (fail the build if not).
@@ -80,10 +82,9 @@ modules = [
     "vllm.v1.attention.ops.triton_unified_attention",
     "vllm.v1.attention.backends.triton_attn",
     "vllm.models.qwen4_exp.nvidia.qsa",
-    "vllm.v1.kv_offload.tiering.fs.integrity",
-    "vllm.v1.kv_offload.cpu.shared_offload_region",
-    "vllm.distributed.device_communicators.cuda_communicator",
-    "vllm.platforms.cuda",
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4",
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton",
+    "vllm.model_executor.model_loader.utils",
 ]
 sources = {m: _source_path(m) for m in modules}
 missing = [m for m, p in sources.items() if p is None]
@@ -91,37 +92,27 @@ print("module sources ok:", not missing, missing)
 if missing:
     raise SystemExit(1)
 
-# offload integrity stack leaf check (cheap path, no GPU dependency).
-import vllm.v1.kv_offload.tiering.fs.integrity as integrity
-print("offload integrity:", callable(integrity.block_checksum))
+# NVFP4 QSA KV below SM89: integer conversions and the routing helper.
+nvfp4 = sources["vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4"].read_text()
+reader = sources["vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton"].read_text()
+assert "def _encode_e4m3" in nvfp4, "integer E4M3 encoder missing"
+assert "def uses_qsa_nvfp4_triton" in reader, "sub-SM89 NVFP4 routing missing"
+print("nvfp4 below sm89: ok")
 
-# QSA static KV scale sidecar loader. model imports qsa, so import
-# it first: qsa imports model at module scope and is not importable
-# ahead of it.
-import vllm.models.qwen4_exp.nvidia.model as qwen_model
-import vllm.models.qwen4_exp.nvidia.qsa as qsa
-print("qwen4_exp nvidia model:", qwen_model.__name__)
-print("qsa sidecar loader:", callable(qsa.load_qsa_static_kv_scales))
+# UVA re-offload on a rebound .data.
+loader = sources["vllm.model_executor.model_loader.utils"].read_text()
+assert "uva_offloaded_data_ptrs" in loader, "UVA rebind re-offload missing"
+print("uva rebind re-offload: ok")
 
-# offload region registration lock.
-import vllm.v1.kv_offload.cpu.shared_offload_region as region
-print("offload reglock:", getattr(region, "_REGLOCK_SUFFIX", None) == ".reglock")
-
-# vanished-load failure symbol the connector catches.
-import vllm.v1.kv_offload.base as offload_base
-print("vanished-key error:", hasattr(offload_base, "OffloadKeyVanishedError"))
-
-# PCIe P2P fully-connected check custom all-reduce consults. The build
-# container has no GPU driver, so the method cannot run here: check
-# that the source defines it.
-src = sources["vllm.platforms.cuda"].read_text(encoding="utf-8")
-p2p_probe = "def is_p2p_fully_connected" in src
-print("p2p fully-connected probe:", p2p_probe)
-assert p2p_probe, "is_p2p_fully_connected missing from vllm/platforms/cuda.py"
+# Qwen4 MoE needs transformers with qwen4_moe; Step 3 must not lower it.
+import importlib.metadata as md
+from packaging.version import Version
+tf_version = md.version("transformers")
+print("transformers:", tf_version)
+assert Version(tf_version) >= Version("5.26"), f"transformers {tf_version} < 5.26"
 
 # flashinfer must stay at upstream's pin, the version the SM8
 # large-head fp8 probe runs against once GPU verification is done.
-import importlib.metadata as md
 fi_version = md.version("flashinfer-python")
 print("flashinfer-python:", fi_version)
 assert fi_version == "0.7.6.post1", (
@@ -131,10 +122,10 @@ assert fi_version == "0.7.6.post1", (
 )
 
 # fork version stamp: the image must report the fork version, not
-# the base release's.
+# the base build's.
 import vllm
 print("fork version:", vllm.__version__)
-assert vllm.__version__ == "0.35.0z", (
+assert vllm.__version__ == "0.35.0z-qwen4-rc2", (
     f"version stamp lost: {vllm.__version__}"
 )
 PY
