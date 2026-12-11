@@ -112,7 +112,10 @@ def test_default_ep_communicator_uses_platform_all2all_backend(
         self.device_group = device_group
         self.unique_name = unique_name
         self.world_size = 1
-        self.use_all2all = unique_name.startswith("ep:") and use_all2all
+        self.ranks = [0]
+        self.global_world_size = 1
+        self.is_ep_communicator = unique_name.split(":")[0] == "ep"
+        self.use_all2all = self.is_ep_communicator and use_all2all
         self.all2all_backend = get_current_vllm_config().parallel_config.all2all_backend
         self.all2all_manager = None
 

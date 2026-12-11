@@ -1100,6 +1100,11 @@ def test_one_and_two_stage_allreduce_bitwise_identical(
         current_platform.visible_device_id_to_physical_device_id(i)
         for i in range(tp_size)
     ]
-    if not current_platform.is_fully_connected(physical_ids):
+    probe = (
+        current_platform.is_p2p_fully_connected
+        if current_platform.is_cuda()
+        else current_platform.is_fully_connected
+    )
+    if not probe(physical_ids):
         pytest.skip("Custom all-reduce needs fully connected GPUs above 2 ranks.")
     multi_process_parallel(monkeypatch, tp_size, 1, one_and_two_stage_allreduce)

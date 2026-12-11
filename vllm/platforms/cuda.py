@@ -343,6 +343,10 @@ class CudaPlatformBase(Platform):
         raise NotImplementedError
 
     @classmethod
+    def is_p2p_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        return cls.is_fully_connected(physical_device_ids)
+
+    @classmethod
     def is_pin_memory_available(cls) -> bool:
         if in_wsl():
             # WSL1 has no CUDA support, so being on the CUDA platform under
@@ -897,6 +901,36 @@ class NvmlCudaPlatform(CudaPlatformBase):
                             " your machine has no NVLink equipped."
                         )
                         return False
+        return True
+
+    @classmethod
+    @with_nvml_context
+    def is_p2p_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        """Query if every pair of gpus has NVLink or direct PCIe P2P read and write.
+
+        The custom all-reduce kernel needs direct peer access, not NVLink
+        specifically.
+        """
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
+        caps_options = (
+            (pynvml.NVML_P2P_CAPS_INDEX_NVLINK,),
+            (pynvml.NVML_P2P_CAPS_INDEX_READ, pynvml.NVML_P2P_CAPS_INDEX_WRITE),
+        )
+        try:
+            for i, handle in enumerate(handles):
+                for peer_handle in handles[i + 1 :]:
+                    if not any(
+                        all(
+                            pynvml.nvmlDeviceGetP2PStatus(handle, peer_handle, caps)
+                            == pynvml.NVML_P2P_STATUS_OK
+                            for caps in option
+                        )
+                        for option in caps_options
+                    ):
+                        return False
+        except pynvml.NVMLError:
+            logger.exception("P2P detection failed.")
+            return False
         return True
 
     @classmethod

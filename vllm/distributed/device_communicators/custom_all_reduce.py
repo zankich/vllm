@@ -275,7 +275,14 @@ class CustomAllreduce:
             dist.all_gather(gather_list, tensor, group=self.group)
             physical_device_ids = [t.item() for t in gather_list]
             assert current_platform.is_cuda_alike()
-            fully_connected = current_platform.is_fully_connected(physical_device_ids)
+            if current_platform.is_cuda():
+                fully_connected = current_platform.is_p2p_fully_connected(
+                    physical_device_ids
+                )
+            else:
+                fully_connected = current_platform.is_fully_connected(
+                    physical_device_ids
+                )
         if same_node and world_size > 2 and not fully_connected:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
