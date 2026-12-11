@@ -20,6 +20,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadingManager,
     OffloadKey,
+    OffloadKeyVanishedError,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
@@ -64,6 +65,10 @@ class _RequestCacheAccess:
     counted_keys: set[OffloadKey] = field(default_factory=set)
     # Keys whose slot checksum this request already verified.
     verified_keys: set[OffloadKey] = field(default_factory=set)
+    # Keys of the committed load plan, readable or pending, and the readable
+    # subset pinned with one reference each until the load or a release.
+    plan_keys: set[OffloadKey] = field(default_factory=set)
+    commit_pins: set[OffloadKey] = field(default_factory=set)
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -364,12 +369,56 @@ class CPUOffloadingManager(OffloadingManager):
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
-        # No pins yet: a present key is committable, even while still pending.
+        # A present key is committable, even while still pending.
         if not keys or any(
             self.lookup(key, req_context) is LookupResult.MISS for key in keys
         ):
+            self._release_plan(req_context.req_id)
             return None
+        state = self._get_request_cache_access(req_context)
+        state.plan_keys = set(keys)
+        self._unpin(state, state.commit_pins - state.plan_keys)
+        self._pin_readable(state, state.plan_keys)
         return dict.fromkeys(keys, CacheHitSource.HOST)
+
+    def _pin_readable(
+        self, state: _RequestCacheAccess, keys: Iterable[OffloadKey]
+    ) -> None:
+        for key in keys:
+            chunk = self._policy.get(key)
+            if (
+                key not in state.commit_pins
+                and chunk is not None
+                and chunk.is_ready
+                and not chunk.invalidated
+            ):
+                self._ref(key, chunk)
+                state.commit_pins.add(key)
+
+    def _unpin(self, state: _RequestCacheAccess, keys: Iterable[OffloadKey]) -> None:
+        keys = [key for key in keys if key in state.commit_pins]
+        state.commit_pins.difference_update(keys)
+        self._unref(keys)
+
+    def _release_plan(self, req_id: str) -> None:
+        state = self._request_accesses.get(req_id)
+        if state is not None:
+            self._unpin(state, list(state.commit_pins))
+            state.plan_keys.clear()
+
+    def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
+        """Pin newly readable keys for every plan that committed them."""
+        for state in self._request_accesses.values():
+            if state.plan_keys:
+                self._pin_readable(state, (k for k in keys if k in state.plan_keys))
+
+    def _plan_has_pending_key(self, state: _RequestCacheAccess) -> bool:
+        return any(
+            (chunk := self._policy.get(key)) is not None
+            and not chunk.is_ready
+            and not chunk.invalidated
+            for key in state.plan_keys - state.commit_pins
+        )
 
     @override
     def prepare_load(
@@ -377,7 +426,10 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
-        return self._prepare_load(keys, req_context, record_access=True)
+        spec = self._prepare_load(keys, req_context, record_access=True)
+        # The load holds its own references now; the plan's pins can go.
+        self._release_plan(req_context.req_id)
+        return spec
 
     def _prepare_load(
         self,
@@ -386,26 +438,45 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         record_access: bool,
     ) -> LoadStoreSpec:
+        # A key carries no reference between its lookup and this call unless
+        # a commit pinned it, so a rejection, an eviction or a reset can remove
+        # it. Signal the vanished key before consuming any key, so earlier keys
+        # keep their ref_cnt and the caller can fail the load as a whole.
+        for key in keys:
+            if self._policy.get(key) is None:
+                logger.warning(
+                    "CPU offload tier: key %.16s vanished before its load "
+                    "(evicted after this request's lookup confirmed it); "
+                    "failing the load",
+                    key.hex(),
+                )
+                raise OffloadKeyVanishedError(key)
         chunks = []
         for key in keys:
             chunk = self._policy.get(key)
-            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            assert chunk is not None
             assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
                 self._mark_demand(chunk, monotonic())
-            if chunk.ref_cnt == 0:
-                self._policy.mark_non_evictable(key)
-                self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
-                assert self._num_evictable_cache_chunks >= 0
-            chunk.ref_cnt += 1
+            self._ref(key, chunk)
             chunks.append(chunk)
         if record_access:
             self._record_request_cache_access(keys, req_context, reused_keys=keys)
         return self._get_load_store_spec(keys, chunks)
 
+    def _ref(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        if chunk.ref_cnt == 0:
+            self._policy.mark_non_evictable(key)
+            self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
+            assert self._num_evictable_cache_chunks >= 0
+        chunk.ref_cnt += 1
+
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
+        self._unref(keys)
+
+    def _unref(self, keys: Iterable[OffloadKey]) -> None:
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -661,6 +732,8 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
+        if stored_keys:
+            self._pin_for_plans(stored_keys)
 
         if removed_keys and self.events is not None:
             self.events.append(
@@ -689,6 +762,8 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        # A plan that never reached prepare_load gives its pins back now.
+        self._release_plan(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
             self._retention.on_request_finished(req_context, ())
@@ -735,6 +810,16 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        # An unscheduled plan releases its pins unless it still waits for one
+        # of its keys to land.
+        live = context.live_plan_req_ids
+        for req_id, state in self._request_accesses.items():
+            if (
+                state.commit_pins
+                and req_id not in live
+                and not self._plan_has_pending_key(state)
+            ):
+                self._unpin(state, list(state.commit_pins))
         self._retention.sweep_expired()
         return False
 

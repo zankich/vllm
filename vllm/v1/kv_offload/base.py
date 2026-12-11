@@ -229,6 +229,18 @@ class PrepareStoreOutput:
     keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
+class OffloadKeyVanishedError(Exception):
+    """A key this request's lookup confirmed left the cache before its load.
+
+    Raised by prepare_load before any key is consumed, so every chunk's
+    ref_cnt is as lookup left them.
+    """
+
+    def __init__(self, key: OffloadKey):
+        super().__init__(f"Offloaded key {key!r} vanished before its load")
+        self.key = key
+
+
 @dataclass(slots=True)
 class OffloadingEvent:
     keys: list[OffloadKey]
@@ -426,10 +438,10 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
-        unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
+        allocated. A manager that pins (the tiering and CPU managers do)
+        reserves the offloaded side only: an unscheduled request's pins are
+        released at the end of the step, and its plan at finish or cache
+        reset. An empty `keys` releases the plan, so it must
         be handled as a release, not a no-op. A repeat call re-pins recorded
         keys that are readable now.
 
@@ -463,6 +475,10 @@ class OffloadingManager(ABC):
         Returns:
             A LoadStoreSpec that can be used by a worker to locate and load
             the actual offloaded KV data.
+
+        Raises:
+            OffloadKeyVanishedError: a key confirmed by this request's lookup
+                is no longer offloaded; no key was prepared.
 
         """
         pass

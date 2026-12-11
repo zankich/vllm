@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -3497,3 +3498,310 @@ def test_integrity_rejection_keeps_available_chunk_count():
     assert manager.lookup(keys[0], make_req_context(req_id="r")) is LookupResult.MISS
 
     assert manager.get_num_available_chunks() == before
+
+
+def test_prepare_load_raises_on_vanished_key_before_consuming(caplog):
+    """Confirmed-vs-reject race: request A's lookup confirms two hits (no
+    load reference is taken until prepare_load), the slot corrupts, and
+    request B's fresh lookup rejects and evicts one chunk. A's
+    prepare_load must signal the vanished key instead of hitting
+    `assert chunk is not None`, and must not consume the keys ahead of
+    it: the load is all-or-nothing. The reject path stays intact: the
+    corrupt bytes are gone and the slot is reusable."""
+    from vllm.v1.kv_offload.base import OffloadKeyVanishedError
+
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=2)
+    store_and_complete(manager, to_keys([1, 2]), _EMPTY_REQ_CTX, write_slot)
+
+    ctx_a = make_req_context(req_id="req-a")
+    ctx_b = make_req_context(req_id="req-b")
+
+    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
+    assert manager.lookup(to_key(2), ctx_a) is LookupResult.HIT
+
+    tamper_slot(0)
+    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+    assert manager._policy.get(to_key(1)) is None
+
+    # The vanished key comes last, so an incremental consumer would already
+    # have taken a load reference on key 2.
+    with (
+        caplog.at_level("WARNING", logger="vllm.v1.kv_offload.cpu.manager"),
+        pytest.raises(OffloadKeyVanishedError) as excinfo,
+    ):
+        manager.prepare_load(to_keys([2, 1]), ctx_a)
+    assert excinfo.value.key == to_key(1)
+    assert len([r for r in caplog.records if "vanished" in r.message]) == 1
+
+    # Key 2 is untouched: no load reference taken (all-or-nothing), and the
+    # rejected chunk's slot left the evictable count with it.
+    chunk = manager._policy.get(to_key(2))
+    assert chunk is not None and chunk.ref_cnt == 0
+    assert manager._num_evictable_cache_chunks == 1
+
+    # Request finish tolerates the vanished key.
+    manager.on_request_finished(ctx_a)
+
+    assert manager.lookup(to_key(1), make_req_context(req_id="req-c")) is (
+        LookupResult.MISS
+    )
+    store_and_complete(manager, to_keys([3]), _EMPTY_REQ_CTX, write_slot)
+    assert manager.lookup(to_key(3), make_req_context(req_id="req-d")) is (
+        LookupResult.HIT
+    )
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_rejected_after_load_finish_tolerates_vanished_key(cache_policy):
+    """A key this request already loaded can still be evicted by a later
+    request's corruption rejection; finishing the request must not fault
+    in either policy while the surviving key stays tracked."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(
+        num_chunks=2, cache_policy=cache_policy
+    )
+    store_and_complete(manager, to_keys([1, 2]), _EMPTY_REQ_CTX, write_slot)
+
+    ctx_a = make_req_context(req_id="req-a")
+    assert manager.prepare_load(to_keys([1, 2]), ctx_a) is not None
+    manager.complete_load(to_keys([1, 2]), ctx_a)
+
+    rejected_chunk = manager._policy.get(to_key(1))
+    assert rejected_chunk is not None
+    tamper_slot(int(rejected_chunk.chunk_id))
+    ctx_b = make_req_context(req_id="req-b")
+    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+
+    manager.on_request_finished(ctx_a)
+
+    assert manager._policy.get(to_key(1)) is None
+    assert manager._policy.get(to_key(2)) is not None
+
+
+# ---------------------------------------------------------------------------
+# Commit pins
+
+
+def _store_ready(
+    manager: CPUOffloadingManager, keys: list[OffloadKey], ctx: ReqContext
+) -> None:
+    out = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+
+def _end_schedule(manager: CPUOffloadingManager, live: Iterable[str] = ()) -> None:
+    manager.on_schedule_end(
+        ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live)
+        )
+    )
+
+
+def _ref_cnt(manager: CPUOffloadingManager, key: OffloadKey) -> int:
+    chunk = manager._policy.get(key)
+    assert chunk is not None
+    return chunk.ref_cnt
+
+
+def _new_request(manager: CPUOffloadingManager, req_id: str) -> ReqContext:
+    ctx = make_req_context(req_id)
+    manager.on_new_request(ctx)
+    return ctx
+
+
+def test_cpu_recommit_repins_readable_keys():
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(47)
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [chunk], ctx)
+    assert manager.commit_hits([chunk], ctx) is not None
+
+    state = manager._request_accesses[ctx.req_id]
+    assert state.commit_pins == {chunk}
+    assert _ref_cnt(manager, chunk) == 1
+
+    # Not scheduled this step: the end-of-step hook releases the pins.
+    _end_schedule(manager)
+    assert state.commit_pins == set()
+    assert chunk in state.plan_keys
+    assert _ref_cnt(manager, chunk) == 0
+
+    # A repeat commit re-pins the readable key.
+    assert manager.commit_hits([chunk], ctx) == {chunk: CacheHitSource.HOST}
+    assert state.commit_pins == {chunk}
+    assert _ref_cnt(manager, chunk) == 1
+
+
+def test_cpu_finished_request_releases_its_commit_pins():
+    """A plan that never reaches prepare_load gives its commit pins back
+    when the request finishes."""
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(50)
+    _store_ready(manager, [chunk], _new_request(manager, "writer"))
+    available = manager.get_num_available_chunks()
+    ctx = _new_request(manager, "req-a")
+    assert manager.commit_hits([chunk], ctx) is not None
+    assert _ref_cnt(manager, chunk) == 1
+    assert manager.get_num_available_chunks() == available - 1
+
+    manager.on_request_finished(ctx)
+
+    assert _ref_cnt(manager, chunk) == 0
+    assert manager.get_num_available_chunks() == available
+
+
+def test_cpu_load_releases_every_commit_pin():
+    """Commit, prepare_load and complete_load leave no reference behind:
+    the load's own pin replaces the commit pin and is dropped at the end."""
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(60)
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [chunk], ctx)
+
+    assert manager.commit_hits([chunk], ctx) is not None
+    assert _ref_cnt(manager, chunk) == 1
+    manager.prepare_load([chunk], ctx)
+    assert _ref_cnt(manager, chunk) == 1
+    manager.complete_load([chunk], ctx)
+
+    assert _ref_cnt(manager, chunk) == 0
+    assert not manager._request_accesses[ctx.req_id].commit_pins
+
+
+def _fill_from_other_request(manager: CPUOffloadingManager, keys) -> None:
+    other = _new_request(manager, "other")
+    for key in keys:
+        _store_ready(manager, [key], other)
+
+
+def test_cpu_committed_chunk_survives_eviction_before_load():
+    """Another request's stores fill the cache between the commit and
+    prepare_load; they evict around the committed chunk, so the load still
+    finds it."""
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(70)
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [chunk], ctx)
+    assert manager.commit_hits([chunk], ctx) is not None
+
+    _fill_from_other_request(manager, to_keys(list(range(71, 76))))
+
+    assert manager._policy.get(chunk) is not None
+    manager.prepare_load([chunk], ctx)
+    manager.complete_load([chunk], ctx)
+
+
+def test_cpu_commit_hits_refuses_the_set_when_a_key_is_missing():
+    manager = make_cpu_manager(num_chunks=4)
+    resident, missing = to_keys([32, 33])
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [resident], ctx)
+    assert manager.commit_hits([resident], ctx) is not None
+    assert _ref_cnt(manager, resident) == 1
+
+    assert manager.commit_hits([resident, missing], ctx) is None
+    state = manager._request_accesses[ctx.req_id]
+    assert state.plan_keys == set()
+    assert state.commit_pins == set()
+    assert _ref_cnt(manager, resident) == 0
+
+
+def test_cpu_commit_hits_empty_set_releases_the_plan():
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(34)
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [chunk], ctx)
+    assert manager.commit_hits([chunk], ctx) is not None
+
+    assert manager.commit_hits((), ctx) is None
+    state = manager._request_accesses[ctx.req_id]
+    assert state.plan_keys == set()
+    assert state.commit_pins == set()
+    assert _ref_cnt(manager, chunk) == 0
+
+
+def test_cpu_commit_hits_repeat_reconciles_the_plan():
+    manager = make_cpu_manager(num_chunks=4)
+    kept, dropped = to_keys([35, 36])
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [kept, dropped], ctx)
+
+    assert manager.commit_hits([kept, dropped], ctx) is not None
+    assert _ref_cnt(manager, dropped) == 1
+    assert manager.commit_hits([kept], ctx) == {kept: CacheHitSource.HOST}
+    state = manager._request_accesses[ctx.req_id]
+    assert state.plan_keys == {kept}
+    assert state.commit_pins == {kept}
+    assert _ref_cnt(manager, kept) == 1
+    assert _ref_cnt(manager, dropped) == 0
+
+
+def test_cpu_deferred_load_keeps_pins_across_schedule_end():
+    """A request whose async load was accepted but deferred stays in
+    live_plan_req_ids while unscheduled, so its pins survive the step and
+    store pressure evicts around them."""
+    manager = make_cpu_manager(num_chunks=4)
+    keys = to_keys([80, 81])
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, keys, ctx)
+    assert manager.commit_hits(keys, ctx) is not None
+
+    _end_schedule(manager, live=[ctx.req_id])
+    _fill_from_other_request(manager, to_keys(list(range(82, 88))))
+
+    manager.prepare_load(keys, ctx)
+    assert [_ref_cnt(manager, key) for key in keys] == [1, 1]
+    manager.complete_load(keys, ctx)
+    assert [_ref_cnt(manager, key) for key in keys] == [0, 0]
+
+
+def test_cpu_pending_plan_keeps_pins_when_unscheduled():
+    """A plan still waiting on a pending key keeps its readable pins through
+    an unscheduled step, and pins the pending key once its store lands."""
+    manager = make_cpu_manager(num_chunks=4)
+    readable, pending = to_keys([90, 91])
+    writer = _new_request(manager, "writer")
+    _store_ready(manager, [readable], writer)
+    out = manager.prepare_store([pending], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None and out.keys_to_store == [pending]
+
+    ctx = _new_request(manager, "req-a")
+    assert manager.commit_hits([readable, pending], ctx) is not None
+    state = manager._request_accesses[ctx.req_id]
+    assert state.commit_pins == {readable}
+
+    _end_schedule(manager)
+    assert state.commit_pins == {readable}
+    assert _ref_cnt(manager, readable) == 1
+
+    manager.complete_store([pending], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert state.commit_pins == {readable, pending}
+    assert _ref_cnt(manager, pending) == 1
+
+    # Nothing pending any more: an unscheduled step releases every pin.
+    _end_schedule(manager)
+    assert state.commit_pins == set()
+    assert [_ref_cnt(manager, key) for key in (readable, pending)] == [0, 0]
+
+
+def test_cpu_reset_between_commit_and_load_raises_vanished():
+    """A reset drops every plan with the cache, so a request that committed
+    before it meets the vanished-key error at load, with no reference taken."""
+    from vllm.v1.kv_offload.base import OffloadKeyVanishedError
+
+    manager = make_cpu_manager(num_chunks=4)
+    kept, lost = to_keys([100, 101])
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [kept, lost], ctx)
+    assert manager.commit_hits([kept, lost], ctx) is not None
+
+    manager.reset_cache()
+    assert ctx.req_id not in manager._request_accesses
+    # Stored again after the reset; the load must not consume it either.
+    _store_ready(manager, [kept], _new_request(manager, "writer"))
+
+    with pytest.raises(OffloadKeyVanishedError) as excinfo:
+        manager.prepare_load([kept, lost], ctx)
+    assert excinfo.value.key == lost
+    assert _ref_cnt(manager, kept) == 0
+    assert manager._num_evictable_cache_chunks == 1
