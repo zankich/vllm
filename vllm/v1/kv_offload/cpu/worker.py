@@ -8,10 +8,13 @@ Copies, streams/events and host registration go through the `CopyEngine` and
 allocation use `torch` directly.
 """
 
+import fcntl
+import os
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -33,7 +36,11 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    _REGLOCK_SUFFIX,
+    SharedOffloadRegion,
+    _reglock_matches_path,
+)
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 logger = init_logger(__name__)
@@ -178,6 +185,85 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def _open_and_lock_reglock(reglock_path: str) -> int:
+    """Open the registration lock file and take the exclusive lock on it.
+
+    The lock excludes the other ranks only while they all hold it on the
+    same inode, so the fd is checked against the path once the lock is
+    taken: a remover that unlinked the path in between leaves this rank
+    holding an inode the path no longer names, and the next rank's
+    O_CREAT makes a second one. Such a rank closes the fd and retries on
+    the file the path names now. The open failure propagates out of the
+    loop: the retry only covers a path that changed between a successful
+    open and the re-check, never a failing open.
+    """
+    while True:
+        # /dev/shm is world-writable, so refuse to follow a symlink a local
+        # user may have planted under this name, the way both removers of
+        # the same path do; O_NOFOLLOW makes os.open raise ELOOP.
+        fd = os.open(reglock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if _reglock_matches_path(fd, reglock_path):
+                return fd
+        except BaseException:
+            # The lock is taken by the time the re-check runs, so the fd
+            # must close before any exception propagates: an open fd
+            # keeps the lock and every later rank blocks until exit.
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+@contextmanager
+def _region_registration_lock(region: SharedOffloadRegion):
+    """Serialize chunked host registration and its rollback across ranks.
+
+    Concurrent registrations over the same pages intermittently fail with
+    cudaErrorInvalidValue on some drivers (observed with tensor-parallel
+    ranks registering one shared region). The exclusive lock
+    serializes chunked registration across ranks through a dedicated lock
+    file at `<region.mmap_path>.reglock`, so it can never conflict with
+    the shared liveness marks on the region itself, which is what the
+    orphan-reclaim sweep probes to tell a live region from an orphan.
+    Routing the exclusive lock through a separate inode keeps those marks
+    visible to a racing sweep during every registration call.
+
+    The lock is only an exclusion while every rank holds it on the same
+    inode, so a rank that finds the file it opened no longer named by the
+    path retries on the current one. Without that check, a remover that
+    unlinks the reglock under the lock lets one rank register on the
+    orphaned inode while a later rank creates a fresh one, and the two
+    critical sections run at once.
+
+    The lock is taken for each register_host call and for a rollback, and
+    released before the pace sleep. A blocked rank waits only while sibling
+    calls hold the lock, never through a sibling's pace sleep, which runs
+    outside the lock. A sweep may remove an aged reglock during a pace
+    sleep, which the inode check above makes safe.
+    """
+    if getattr(region, "fd", None) is None:
+        yield
+        return
+    reglock_path = region.mmap_path + _REGLOCK_SUFFIX
+    reglock_fd = _open_and_lock_reglock(reglock_path)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(reglock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(reglock_fd)
+
+
+def _unregister_under_lock(region: SharedOffloadRegion, addresses: list[int]) -> None:
+    """Roll back registered chunks, taking the reglock only when there are any."""
+    if addresses:
+        with _region_registration_lock(region):
+            for registered in reversed(addresses):
+                region.registrar.unregister_host(registered)
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -228,14 +314,25 @@ def pin_mmap_region(
         )
 
     # Register, drain and roll back through the same helper, so a failed
-    # chunk leaves neither a pending error nor a partly pinned region.
+    # chunk leaves neither a pending error nor a partly pinned region. The
+    # region's reglock is held for each registration call and for the
+    # rollback, not across the pace sleep, whichever range set this rank
+    # registers.
     addresses: list[int] = []
     registered_bytes = 0
     for offset, size in ranges:
         address = base_ptr + offset
-        t0 = time.monotonic()
         stopped = should_stop is not None and should_stop()
-        if not stopped and registrar.register_host(address, size):
+        ok = False
+        if not stopped:
+            try:
+                with _region_registration_lock(region):
+                    t0 = time.monotonic()
+                    ok = registrar.register_host(address, size)
+            except BaseException:
+                _unregister_under_lock(region, addresses)
+                raise
+        if ok:
             addresses.append(address)
             registered_bytes += size
             if pace > 0:
@@ -249,8 +346,7 @@ def pin_mmap_region(
                 offset / 1e9,
                 total_size / 1e9,
             )
-        for registered in reversed(addresses):
-            registrar.unregister_host(registered)
+        _unregister_under_lock(region, addresses)
         return
 
     region.pinned_addresses.extend(addresses)
