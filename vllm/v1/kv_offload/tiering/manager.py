@@ -457,6 +457,13 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
 
+        # Tiers that declare the cascade cross-check slot verify the bytes
+        # they persist against the primary tier's recorded checksums.
+        verify = self.primary_tier.verify_stored_slot
+        for tier in self.secondary_tiers:
+            if hasattr(tier, "_store_cross_check"):
+                tier._store_cross_check = verify  # ty: ignore[invalid-assignment]
+
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
         # TransferJob.is_promotion distinguishes direction:

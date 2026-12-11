@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.tiering import test_fs_tier as fs_tests
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -34,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload import integrity
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -433,6 +435,8 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         self.finished_jobs: list[JobResult] = []
         self.submitted_loads: list[TransferJob] = []
         self.submitted_stores: list[TransferJob] = []
+        # Declares the cascade cross-check slot the tiering manager wires.
+        self._store_cross_check = None
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         return self.lookup_result
@@ -4067,13 +4071,15 @@ class TestTieringOffloadingManagerWithFsTier:
 
     @staticmethod
     def _write_keys_to_fs(fs_tier: FileSystemTierManager, keys) -> None:
-        """Create key files directly in the FS tier's backing directory, bypassing
-        the store-job mechanism."""
+        """Create key files and their integrity records directly in the FS
+        tier's backing directory, bypassing the store-job mechanism."""
+        payload = bytes(fs_tier.block_size_bytes)
         for k in keys:
             path = fs_tier.file_mapper.get_file_name(k)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
-                f.write(bytes(fs_tier.block_size_bytes))
+                f.write(payload)
+            integrity.write_record(path, bytes(k), payload)
 
     @staticmethod
     @contextmanager
@@ -4412,3 +4418,87 @@ def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
     assert primary.lookup(key, ReqContext(req_id="promoted")) is LookupResult.HIT
     stored = bytes(view[start : start + row_bytes])
     assert primary.verify_stored_slot(key, stored) is True
+
+
+def test_tiering_manager_wires_cascade_cross_check(manager_lock):
+    """A secondary tier declaring the cascade cross-check slot gets it wired
+    to the primary's verify_stored_slot."""
+    mock_region = _mock_mmap_region(4)
+    primary_tier = CPUPrimaryTierOffloadingManager(
+        num_chunks=4, mmap_region=mock_region
+    )
+    stub_tier = MetricsSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(mock_region.create_kv_memoryview(), manager_lock),
+        tier_type="test_wiring",
+    )
+    assert stub_tier._store_cross_check is None
+
+    TieringOffloadingManager(
+        primary_tier=primary_tier, secondary_tiers=[stub_tier], lock=manager_lock
+    )
+
+    assert stub_tier._store_cross_check == primary_tier.verify_stored_slot
+
+
+def test_tiering_lookup_promotes_from_fs_across_restart(tmp_path, manager_lock):
+    """Cross-restart restore at the tiering layer: blocks persisted to the
+    fs tier by an earlier engine instance must be found, promoted into a
+    fresh CPU primary tier, and answered HIT."""
+    tensor = fs_tests._page_aligned_rand_tensor(
+        fs_tests._NUM_BLOCKS, fs_tests._BLOCK_ELEMENTS
+    )
+    seed = FileSystemTierManager(
+        offloading_spec=fs_tests._MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    target = fs_tests.key(1)
+    seed.submit_store(fs_tests.make_job(1, [target], [1]))
+    results = fs_tests.drain(seed)
+    assert results and all(r.success for r in results)
+    seed.shutdown()
+
+    region = MagicMock()
+    region.create_kv_memoryview.return_value = memoryview(tensor.numpy())
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=fs_tests._NUM_BLOCKS, mmap_region=region
+    )
+    fs = FileSystemTierManager(
+        offloading_spec=fs_tests._MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    manager = TieringOffloadingManager(
+        primary_tier=primary, secondary_tiers=[fs], lock=manager_lock
+    )
+    req = ReqContext(req_id="restart")
+    manager.on_new_request(req)
+    try:
+        first = manager.lookup(target, req)
+        assert first in (LookupResult.HIT_PENDING, LookupResult.RETRY), (
+            f"fs-resident block must not answer MISS, got {first}"
+        )
+        ctx = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
+        manager.on_schedule_end(ctx)
+        deadline = time.monotonic() + 5.0
+        result = first
+        while time.monotonic() < deadline:
+            result = manager.lookup(target, req)
+            manager.on_schedule_end(ctx)
+            if result is LookupResult.HIT:
+                break
+            time.sleep(0.05)
+        assert result is LookupResult.HIT, (
+            f"promotion must complete into the primary tier, got {result}"
+        )
+    finally:
+        manager.shutdown()
