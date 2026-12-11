@@ -3807,6 +3807,32 @@ def test_cpu_reset_between_commit_and_load_raises_vanished():
     assert manager._num_evictable_cache_chunks == 1
 
 
+def test_cpu_reset_then_pending_restore_raises_vanished():
+    """A key re-stored after a reset but still pending at the earlier
+    request's load is a different chunk, so the load fails as vanished
+    before any key takes a reference."""
+    from vllm.v1.kv_offload.base import OffloadKeyVanishedError
+
+    manager = make_cpu_manager(num_chunks=4)
+    kept, pending = to_keys([110, 111])
+    ctx = _new_request(manager, "req-a")
+    _store_ready(manager, [kept, pending], ctx)
+    assert manager.commit_hits([kept, pending], ctx) is not None
+
+    manager.reset_cache()
+    writer = _new_request(manager, "writer")
+    _store_ready(manager, [kept], writer)
+    out = manager.prepare_store([pending], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None and out.keys_to_store == [pending]
+    pending_ref_cnt = _ref_cnt(manager, pending)
+
+    with pytest.raises(OffloadKeyVanishedError) as excinfo:
+        manager.prepare_load([kept, pending], ctx)
+    assert excinfo.value.key == pending
+    assert _ref_cnt(manager, kept) == 0
+    assert _ref_cnt(manager, pending) == pending_ref_cnt
+
+
 def test_lookup_after_request_finished_retains_no_state(caplog):
     manager, write_slot, _ = make_armed_integrity_manager(num_chunks=2)
     store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)

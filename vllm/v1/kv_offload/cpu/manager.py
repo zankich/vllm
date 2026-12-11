@@ -444,10 +444,12 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> LoadStoreSpec:
         # A key carries no reference between its lookup and this call unless
         # a commit pinned it, so a rejection, an eviction or a reset can remove
-        # it. Signal the vanished key before consuming any key, so earlier keys
+        # it. A pending key here is a different chunk stored after a reset.
+        # Signal the vanished key before consuming any key, so earlier keys
         # keep their ref_cnt and the caller can fail the load as a whole.
         for key in keys:
-            if self._policy.get(key) is None:
+            chunk = self._policy.get(key)
+            if chunk is None or not chunk.is_ready:
                 logger.warning(
                     "CPU offload tier: key %.16s vanished before its load "
                     "(evicted after this request's lookup confirmed it); "
@@ -459,7 +461,6 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             chunk = self._policy.get(key)
             assert chunk is not None
-            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
                 self._mark_demand(chunk, monotonic())
             self._ref(key, chunk)
