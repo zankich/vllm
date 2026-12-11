@@ -1,10 +1,22 @@
 # Build:    mkdir -p forks \
 #             && git diff a7969e711d0c HEAD -- vllm/ > forks/v0.35.0z-qwen4.patch \
-#             && docker build -t 0.35.0z-qwen4-rc2 -f Dockerfile .
+#             && docker build -t 0.35.0z-qwen4-rc3 -f Dockerfile .
+
+# Step 0: build the Rust frontend from this branch's rust/ tree. The
+# base image ships the nightly's vllm-rs, which lacks the fork's
+# renderer changes. Same toolchain as rust-toolchain.toml; bookworm's
+# glibc is older than the base image's, so the binary runs there.
+FROM rust:1.95-bookworm AS vllm-rs
+COPY rust /src/rust
+RUN cd /src/rust \
+    && VLLM_RS_BUILD_VERSION=0.35.0z-qwen4-rc3 cargo build --release --locked \
+        --manifest-path src/cmd/Cargo.toml --bin vllm-rs --features native-tls-vendored \
+    && cp target/release/vllm-rs /vllm-rs
 
 # Step 1: start from the upstream nightly at a7969e711d0c, pinned by
 # commit tag. Its kernels cover sm_86 and sm_120; the fork patches are
-# Python and Triton only, so no extension rebuild is needed.
+# Python, Triton and the Rust frontend binary, so no extension rebuild
+# is needed.
 FROM vllm/vllm-openai:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4
 
 # Step 2: apply the fork patches. The diff carries vllm/ source
@@ -15,6 +27,14 @@ RUN SITE="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(impor
     && cd "$SITE" \
     && patch -p1 --fuzz=0 < /tmp/v0.35.0z-qwen4.patch \
     && rm /tmp/v0.35.0z-qwen4.patch
+
+# Step 2.5: replace the packaged vllm-rs, which /usr/local/bin/vllm-rs
+# links to, with the one Step 0 built.
+COPY --from=vllm-rs /vllm-rs /tmp/vllm-rs
+RUN SITE="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).parent)')" \
+    && install -m 0755 /tmp/vllm-rs "$SITE/vllm-rs" \
+    && rm /tmp/vllm-rs \
+    && test "$(vllm-rs --version)" = "vllm-rs 0.35.0z-qwen4-rc3"
 
 # Step 3: audio serving deps; the base image already ships
 # libsndfile1, soundfile's system dep. torch 2.14.0 pins
@@ -53,9 +73,9 @@ p = pathlib.Path(importlib.util.find_spec("vllm").origin).parent / "_version.py"
 src = p.read_text(encoding="utf-8")
 old = "__version__ = version = '0.35.0rc1.dev714+ga7969e711'"
 assert old in src, f"unexpected _version.py: {src!r}"
-src = src.replace(old, "__version__ = version = '0.35.0z-qwen4-rc2'")
+src = src.replace(old, "__version__ = version = '0.35.0z-qwen4-rc3'")
 p.write_text(src, encoding="utf-8")
-print("stamped: vllm.__version__ = 0.35.0z-qwen4-rc2")
+print("stamped: vllm.__version__ = 0.35.0z-qwen4-rc3")
 PY
 
 # Step 4: verify the fork patches actually landed (fail the build if not).
@@ -125,7 +145,13 @@ assert fi_version == "0.7.6.post1", (
 # the base build's.
 import vllm
 print("fork version:", vllm.__version__)
-assert vllm.__version__ == "0.35.0z-qwen4-rc2", (
+assert vllm.__version__ == "0.35.0z-qwen4-rc3", (
     f"version stamp lost: {vllm.__version__}"
+)
+
+# qwen4 renderer continues a final assistant turn instead of refusing it.
+renderer = _source_path("vllm.renderers.qwen4").read_text()
+assert 'continue_final_message = kwargs.pop("continue_final_message"' in renderer, (
+    "qwen4 renderer still refuses continue_final_message"
 )
 PY
