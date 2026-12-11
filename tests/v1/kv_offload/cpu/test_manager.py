@@ -3805,3 +3805,17 @@ def test_cpu_reset_between_commit_and_load_raises_vanished():
     assert excinfo.value.key == lost
     assert _ref_cnt(manager, kept) == 0
     assert manager._num_evictable_cache_chunks == 1
+
+
+def test_lookup_after_request_finished_retains_no_state(caplog):
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=2)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+    ctx = make_req_context(req_id="finished")
+    manager.on_new_request(ctx)
+    manager.on_request_finished(ctx)
+
+    with caplog.at_level("WARNING", logger="vllm.v1.kv_offload.cpu.manager"):
+        assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+
+    assert "finished" not in manager._request_accesses
+    assert not [r for r in caplog.records if "after it finished" in r.message]

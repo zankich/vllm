@@ -357,12 +357,16 @@ class CPUOffloadingManager(OffloadingManager):
             # Each request hashes a key once and trusts the verdict afterwards.
             # A referenced chunk is served unverified, since an in-flight load
             # already reads it.
-            state = self._get_request_cache_access(req_context)
-            if key not in state.verified_keys:
+            # A finished request keeps no state, so a late lookup verifies
+            # without recording the verdict.
+            finished = req_context.req_id in self._finished_req_ids
+            state = None if finished else self._get_request_cache_access(req_context)
+            if state is None or key not in state.verified_keys:
                 if self._slot_checksum(key, chunk.chunk_id) != self._integrity.get(key):
                     self._reject_corrupt_chunk(key, chunk)
                     return LookupResult.MISS
-                state.verified_keys.add(key)
+                if state is not None:
+                    state.verified_keys.add(key)
         return LookupResult.HIT
 
     @override
