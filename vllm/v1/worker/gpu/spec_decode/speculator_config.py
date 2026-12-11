@@ -255,6 +255,8 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             quantization=spec.quantization,
             quantization_config=cls.draft_quantization_config(spec),
             enforce_eager=target.enforce_eager,
+            enable_sleep_mode=target.enable_sleep_mode,
+            enable_cumem_allocator=target.enable_cumem_allocator,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
             config_format=target.config_format,
