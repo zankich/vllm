@@ -707,16 +707,33 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
         """Build base ChatCompletionRequest."""
+        last = openai_messages[-1] if openai_messages else {}
+        content = last.get("content")
+        # A final assistant turn with text is a prefill the model continues. One
+        # that calls tools is closed history: continuing it would cut the prompt
+        # after its text and drop the calls.
+        continuation = (
+            last.get("role") == "assistant"
+            and not last.get("tool_calls")
+            and (
+                bool(content)
+                if isinstance(content, str)
+                else any(p["type"] == "text" and p.get("text") for p in content or ())
+            )
+        )
         if isinstance(anthropic_request, AnthropicCountTokensRequest):
             return _CountTokensChatRequest(
                 model=anthropic_request.model,
                 messages=openai_messages,
+                add_generation_prompt=not continuation,
+                continue_final_message=continuation,
                 chat_template_kwargs=anthropic_request.chat_template_kwargs,
             )
-
         return ChatCompletionRequest(
             model=anthropic_request.model,
             messages=openai_messages,
+            add_generation_prompt=not continuation,
+            continue_final_message=continuation,
             max_tokens=anthropic_request.max_tokens,
             max_completion_tokens=anthropic_request.max_tokens,
             stop=anthropic_request.stop_sequences,
