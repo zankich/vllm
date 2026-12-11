@@ -100,12 +100,15 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
                 "Qwen4 native chat encoding does not accept a Jinja chat template.",
                 parameter="chat_template",
             )
-        if kwargs.pop("continue_final_message", False):
-            raise VLLMValidationError(
-                "Qwen4 native chat encoding does not support continuing "
-                "a final message.",
-                parameter="continue_final_message",
-            )
+        continue_final_message = kwargs.pop("continue_final_message", False)
+        if continue_final_message:
+            if not conversation or conversation[-1]["role"] != "assistant":
+                raise VLLMValidationError(
+                    "Cannot continue the final message when the last message "
+                    "is not from the assistant.",
+                    parameter="continue_final_message",
+                )
+            kwargs["add_generation_prompt"] = False
         if "thinking" in kwargs:
             kwargs["enable_thinking"] = kwargs.pop("thinking")
         if kwargs.get("reasoning_effort") == "none":
@@ -119,7 +122,15 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             )
         }
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        token_ids = tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        if continue_final_message:
+            # The encoder closes every assistant turn with these two segments;
+            # dropping them leaves the final turn open for generation.
+            turn_end = tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+            if token_ids[-len(turn_end) :] != turn_end:
+                raise ValueError("Qwen4 encoder left the final turn unclosed.")
+            token_ids = token_ids[: -len(turn_end)]
+        return token_ids
 
     def render_messages(
         self,

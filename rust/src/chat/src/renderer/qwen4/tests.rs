@@ -169,6 +169,29 @@ fn assistant_text_trims_only_nonempty_outer_parts() {
 }
 
 #[test]
+fn continue_final_message_leaves_the_assistant_turn_open() {
+    let mut request = crate::ChatRequest {
+        messages: vec![
+            ChatMessage::user("Name a color."),
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
+                text: "The color is".to_string(),
+            }]),
+        ],
+        ..crate::ChatRequest::for_test()
+    };
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+    let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let (token_ids, _) = render(&request);
+
+    assert_eq!(
+        tokenizer.decode(&token_ids, false).unwrap(),
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>user\nName a color.<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>The color is"
+    );
+}
+
+#[test]
 fn tool_schemas_use_python_json_spacing() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("src/renderer/qwen4/fixtures/tools.json");
