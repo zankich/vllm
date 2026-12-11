@@ -61,19 +61,52 @@ REGION_SEGMENTS = 32
 _REGLOCK_SUFFIX = ".reglock"
 
 
-def _hold_shared_lock(fd: int, path: str) -> None:
-    """Mark this region as in use for as long as the process lives.
+def _hold_shared_lock(fd: int, path: str) -> bool:
+    """Mark this region as in use for as long as the process lives, and
+    return whether the marked file is still the one the path names.
 
     The lock is advisory and shared, so every worker of the same engine can
     hold it at once; the kernel releases it when the process exits, however
     it exits. `_reclaim_orphaned_regions` reads it to tell a live region
     from an orphan. A filesystem that does not support `flock` only costs
     us that signal, so failure here is logged and ignored.
+
+    The lock blocks while a sweep holds its exclusive probe, which the sweep
+    takes without blocking and releases once it has unlinked the file or
+    left it. A file the sweep unlinked meanwhile is no longer the region the
+    other ranks open, so the caller must open the path again.
     """
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH)
     except OSError:
         logger.debug("Could not flock %s; orphan reclaim disabled for it", path)
+        return True
+    return _reglock_matches_path(fd, path)
+
+
+def _open_region_file(path: str) -> tuple[int, bool]:
+    """Create or join the region's first file, holding its liveness lock.
+
+    Returns the fd and whether this call created the file. A file a sweep
+    reclaimed between the open and the lock is dropped and the path opened
+    again, so every rank ends on the inode the path names."""
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except FileNotFoundError:
+                continue
+            created = False
+        try:
+            if _hold_shared_lock(fd, path):
+                return fd, created
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
 
 
 def _reglock_matches_path(fd: int, path: str) -> bool:
@@ -232,13 +265,6 @@ def _reclaim_orphaned_regions() -> None:
     now = time.time()
     for path in glob.glob(_mmap_orphan_glob()):
         try:
-            if os.path.getsize(path) == 0:
-                try:
-                    age = now - os.path.getmtime(path)
-                except OSError:
-                    continue
-                if age < _MIN_ORPHAN_AGE_S:
-                    continue
             # /dev/shm is world-writable, so refuse to follow a symlink a
             # local user may have planted under our glob; O_NOFOLLOW makes
             # os.open raise ELOOP, which the enclosing handler catches.
@@ -248,6 +274,11 @@ def _reclaim_orphaned_regions() -> None:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     continue  # still held: a live engine owns this region
+                st = os.fstat(f.fileno())
+                if st.st_size == 0 and now - st.st_mtime < _MIN_ORPHAN_AGE_S:
+                    # Judge the file this fd locked, not the one the glob
+                    # saw: a creator may have replaced it before its lock.
+                    continue
                 if not _reglock_matches_path(f.fileno(), path):
                     # The path names a different file now: another remover
                     # took this orphan and a new region lives at the name.
@@ -486,15 +517,13 @@ class SharedOffloadRegion:
         # region frees the tmpfs budget this allocation draws on.
         _reclaim_orphaned_regions()
         try:
-            try:
-                self.fd: int | None = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                )
-            except FileExistsError:
-                # Joiner path — another worker won O_EXCL. Reopen and wait
-                # for the file to reach expected size.
-                self.fd = os.open(self.mmap_path, os.O_RDWR)
-                _hold_shared_lock(self.fd, self.mmap_path)
+            # The creator holds the lock from before anything fallible: the
+            # lock is the liveness mark a sibling rank's orphan sweep probes.
+            self.fd: int | None
+            self.fd, self._creator = _open_region_file(self.mmap_path)
+            if not self._creator:
+                # Joiner path — another worker won O_EXCL. Wait for the file
+                # to reach expected size.
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
@@ -502,13 +531,6 @@ class SharedOffloadRegion:
                 # failure here must clean up so concurrent joiners don't
                 # land on a 0-byte stub and spin in _wait_for_file_size
                 # for the full 30 s timeout.
-                self._creator = True
-                # Lock before anything fallible: the lock is the liveness
-                # mark a sibling rank's orphan sweep probes, and the window
-                # between the create and this lock is the one window where
-                # the sweep could mistake this fresh region for a dead
-                # prior incarnation under the same engine id.
-                _hold_shared_lock(self.fd, self.mmap_path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
