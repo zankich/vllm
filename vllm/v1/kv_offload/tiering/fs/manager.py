@@ -351,18 +351,29 @@ class FileSystemTierManager(SecondaryTierManager):
                         integrity.remove_block(path, "storage-id")
                         removed.append(k)
                         raise OSError(f"storage identity changed for {path}")
+                load_failure: OSError | None = None
                 if n:
-                    batch_load_block(
-                        paths[:n],
-                        self._primary_kv_view,
-                        offsets[:n],
-                        self._block_size,
-                        self._use_o_direct,
-                    )
-                # Post-check: the bytes just read must match the record.
+                    try:
+                        batch_load_block(
+                            paths[:n],
+                            self._primary_kv_view,
+                            offsets[:n],
+                            self._block_size,
+                            self._use_o_direct,
+                        )
+                    except OSError as exc:
+                        load_failure = exc
+                # Post-check every block that was read, including the prefix
+                # of a batch that failed partway: its bytes must match the
+                # record before it is kept.
+                loaded = (
+                    n
+                    if load_failure is None
+                    else getattr(load_failure, "num_succeeded", 0)
+                )
                 view = self._primary_kv_view.cast("B")
                 for i, (path, k, offset) in enumerate(
-                    zip(paths[:n], keys[:n], offsets[:n])
+                    zip(paths[:loaded], keys[:loaded], offsets[:loaded])
                 ):
                     record = integrity.read_record(path)
                     if record is None or record != (
@@ -378,6 +389,8 @@ class FileSystemTierManager(SecondaryTierManager):
                         # Blocks before this one verified and are kept.
                         failure.num_succeeded = i  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
                         raise failure
+                if load_failure is not None:
+                    raise load_failure
                 if n < len(paths):
                     absent = FileNotFoundError(f"payload missing: {paths[n]}")
                     absent.num_succeeded = n  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
