@@ -276,6 +276,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
+        self._kv_bytes = self._kv_memoryview.cast("B")
+        self._integrity = {}
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -364,6 +366,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     @override
     def shutdown(self) -> None:
         super().shutdown()
+        if self._kv_bytes is not None:
+            self._kv_bytes.release()
+        self._kv_bytes = None
+        self._integrity = None
         self._kv_memoryview.release()
         self._mmap_region.cleanup()
 

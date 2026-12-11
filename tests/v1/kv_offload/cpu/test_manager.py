@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
 
@@ -3278,3 +3278,222 @@ def test_store_trigger_and_success_are_keyword_only():
             keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+# ---------------------------------------------------------------------------
+# Slot-checksum integrity (CPU tier)
+
+
+def make_armed_integrity_manager(
+    num_chunks: int = 4, chunk_size: int = 64, **kwargs
+) -> tuple[CPUOffloadingManager, Callable[[int, int], None], Callable[[int], None]]:
+    """A manager with slot checksums armed over a tamperable byte buffer.
+
+    Mirrors the arming the tiering primary-tier manager performs: a view of
+    the tier's slot bytes supplies the input every checksum is taken over.
+    """
+    manager = make_cpu_manager(num_chunks=num_chunks, **kwargs)
+    buf = np.zeros(num_chunks * chunk_size, dtype=np.uint8)
+    view = memoryview(buf)
+    manager._kv_bytes = view
+    manager._integrity = {}
+
+    def write_slot(chunk_id: int, key: int) -> None:
+        view[chunk_id * chunk_size : (chunk_id + 1) * chunk_size] = bytes(
+            ([(key + chunk_id) % 251] * 3 + [0x41]) * (chunk_size // 4)
+        )
+
+    def tamper_slot(chunk_id: int) -> None:
+        view[chunk_id * chunk_size] ^= 0xFF
+
+    return manager, write_slot, tamper_slot
+
+
+def store_and_complete(manager, keys, ctx, write_slot) -> None:
+    out = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    for key, chunk in zip(out.keys_to_store, out.store_spec.chunk_ids):
+        write_slot(int(chunk), int.from_bytes(key[:4], "big") % 1000)
+    manager.complete_store(out.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+
+def test_lookup_miss_and_evict_when_slot_corrupt_after_store():
+    """Stored clean, bytes clobbered later (aliasing, torn writes). A later
+    request's lookup must answer MISS, not HIT, and the corrupt chunk must
+    leave the cache."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=4)
+    store_and_complete(manager, to_keys([1, 2]), _EMPTY_REQ_CTX, write_slot)
+
+    assert (
+        manager.lookup(to_key(1), make_req_context(req_id="first")) is LookupResult.HIT
+    )
+
+    tamper_slot(0)
+
+    assert (
+        manager.lookup(to_key(1), make_req_context(req_id="second"))
+        is LookupResult.MISS
+    )
+    # Evicted: a subsequent store reuses the freed slot without error.
+    store_and_complete(manager, to_keys([3]), _EMPTY_REQ_CTX, write_slot)
+    assert (
+        manager.lookup(to_key(3), make_req_context(req_id="third")) is LookupResult.HIT
+    )
+
+
+def test_integrity_rejection_emits_removal_event():
+    """A rejected chunk must announce its death (removed=True event) so
+    event consumers learn the key is gone, mirroring eviction semantics.
+
+    Known carrier limit, deliberately not tested as detection: corruption
+    between the GPU->CPU copy and the store-time recording lands recorded
+    — the checksum anchors truth at complete_store. Post-recording
+    corruption is the detectable class.
+    """
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(
+        num_chunks=4, enable_events=True
+    )
+    store_and_complete(manager, to_keys([1, 2]), _EMPTY_REQ_CTX, write_slot)
+    list(manager.take_events())
+
+    tamper_slot(0)
+    assert (
+        manager.lookup(to_key(1), make_req_context(req_id="detects"))
+        is LookupResult.MISS
+    )
+
+    events = list(manager.take_events())
+    assert len(events) == 1
+    assert events[0].removed is True
+    assert set(events[0].keys) == set(to_keys([1]))
+
+
+def test_in_flight_corrupt_chunk_serves_current_request_and_rejects_next():
+    """A chunk referenced by an in-flight load (ref_cnt > 0) skips the
+    integrity verify on lookup: the copy already in flight completes, and
+    the next request's first lookup rejects. Rejecting mid-flight instead
+    would pull bytes out from under the in-flight copy."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=4)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+
+    load = manager.prepare_load(to_keys([1]), _EMPTY_REQ_CTX)
+    assert load is not None  # ref_cnt now 1
+
+    tamper_slot(0)
+
+    # In flight: the verify is skipped and the lookup still answers HIT.
+    assert (
+        manager.lookup(to_key(1), make_req_context(req_id="in-flight"))
+        is LookupResult.HIT
+    )
+    assert manager._policy.get(to_key(1)) is not None
+
+    manager.complete_load(to_keys([1]), _EMPTY_REQ_CTX)  # ref_cnt back to 0
+
+    # The next request's first lookup rejects the corrupt chunk.
+    assert manager.lookup(to_key(1), make_req_context(req_id="next")) is (
+        LookupResult.MISS
+    )
+    assert manager._policy.get(to_key(1)) is None
+
+
+def test_integrity_silent_without_memoryview():
+    """No buffer armed (plain-spec construction has no bytes to checksum):
+    behavior is exactly the legacy contract — corruption is not detectable
+    and lookup still answers HIT. This is what every unarmed manager runs
+    with."""
+    manager = make_cpu_manager(num_chunks=4)
+    out = manager.prepare_store(
+        to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert out is not None
+    manager.complete_store(
+        out.keys_to_store, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
+
+
+def test_integrity_verification_once_per_request_context():
+    """Scheduler-thread cost bound: a request verifies each key's bytes on
+    its first lookup and trusts that verdict for the request's lifetime;
+    a different request re-verifies. Intra-request corruption after the
+    first lookup is answered HIT by design; cross-request corruption is
+    caught by the next request's first lookup."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=4)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+
+    ctx_a = make_req_context(req_id="req-a")
+    ctx_b = make_req_context(req_id="req-b")
+    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
+
+    tamper_slot(0)
+    # Same request: cached verdict, still HIT (documented design limit).
+    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
+    # New request: re-verified, rejected, MISS.
+    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+
+
+def test_verify_stored_slot_cross_check():
+    """The cascade cross-check source: whether given bytes match the
+    checksum recorded at this key's CPU-store completion. True/False for
+    a recorded key, None when slot checksums are off or unrecorded."""
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=2)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+
+    key = to_key(1)
+    stored_chunk = manager._policy.get(key)
+    assert stored_chunk is not None
+    chunk_id = int(stored_chunk.chunk_id)
+    view = manager._kv_bytes
+    assert view is not None
+    size = len(view) // manager._num_chunks
+    stored = bytes(view[chunk_id * size : (chunk_id + 1) * size])
+    tampered = bytearray(stored)
+    tampered[0] ^= 0xFF
+
+    assert manager.verify_stored_slot(key, stored) is True
+    assert manager.verify_stored_slot(key, bytes(tampered)) is False
+    assert manager.verify_stored_slot(to_key(9), stored) is None
+
+    no_view_manager = make_cpu_manager(num_chunks=2)
+    assert no_view_manager.verify_stored_slot(key, stored) is None
+
+
+def test_lookup_hashes_each_key_once_per_request(monkeypatch):
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=64)
+    keys = to_keys(list(range(64)))
+    store_and_complete(manager, keys, _EMPTY_REQ_CTX, write_slot)
+
+    calls = 0
+    real = manager_module.block_checksum
+
+    def counting(key, payload):
+        nonlocal calls
+        calls += 1
+        return real(key, payload)
+
+    monkeypatch.setattr(manager_module, "block_checksum", counting)
+
+    ctx_a = make_req_context(req_id="req-a")
+    for _ in range(3):
+        for key in keys:
+            assert manager.lookup(key, ctx_a) is LookupResult.HIT
+    ctx_b = make_req_context(req_id="req-b")
+    for key in keys:
+        assert manager.lookup(key, ctx_b) is LookupResult.HIT
+
+    assert calls == 128
+
+
+def test_integrity_rejection_keeps_available_chunk_count():
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=4)
+    keys = to_keys([1, 2, 3, 4])
+    store_and_complete(manager, keys, _EMPTY_REQ_CTX, write_slot)
+    before = manager.get_num_available_chunks()
+
+    chunk = manager._policy.get(keys[0])
+    assert chunk is not None
+    tamper_slot(int(chunk.chunk_id))
+    assert manager.lookup(keys[0], make_req_context(req_id="r")) is LookupResult.MISS
+
+    assert manager.get_num_available_chunks() == before

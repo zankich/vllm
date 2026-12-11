@@ -3539,6 +3539,54 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
         worker.cleanup()
 
 
+def test_primary_tier_shutdown_releases_slot_state(monkeypatch, caplog_vllm):
+    """Shutdown drops the slot views and checksum records of the primary tier,
+    so the scheduler's mapping of the shared region actually closes."""
+    page = region_module.mmap.PAGESIZE
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", page)
+    monkeypatch.setattr(
+        region_module, "_get_populate_write_fn", lambda _: lambda *args: None
+    )
+    monkeypatch.setattr(
+        tiering_spec_module, "CPUOffloadingWorker", lambda **kw: kw["mmap_region"]
+    )
+    config = make_offloading_config(
+        spec_name="TieringOffloadingSpec",
+        engine_id=f"test-tiering-{uuid.uuid4()}",
+        cpu_bytes_to_use=8 * 2 * page,
+        worker_kv_bytes_per_block=page,
+        world_size=2,
+    )
+    worker = cast(
+        region_module.SharedOffloadRegion,
+        TieringOffloadingSpec(config).create_worker(MagicMock()),
+    )
+    spec = TieringOffloadingSpec(config)
+    try:
+        manager = cast(TieringOffloadingManager, spec.get_manager())
+        primary = manager.primary_tier
+        out = primary.prepare_write(to_keys([1, 2]), _CTX)
+        assert out is not None
+        assert isinstance(out.store_spec, CPULoadStoreSpec)
+        for chunk_id in out.store_spec.chunk_ids:
+            np.asarray(primary.get_kv_memoryview())[chunk_id] = 1
+        primary.complete_write(out.keys_to_store, _CTX)
+        assert len(primary._integrity) == 2
+
+        manager.shutdown()
+
+        assert primary._kv_bytes is None
+        assert primary._integrity is None
+        assert primary._mmap_region.mmap_obj is None
+        assert not [
+            r.getMessage()
+            for r in caplog_vllm.records
+            if "Keeping" in r.getMessage() and "mapped" in r.getMessage()
+        ]
+    finally:
+        worker.cleanup()
+
+
 def test_cascade_store_feeds_backpressure_only_written_bytes(
     tmp_path, manager_lock, monkeypatch
 ):
@@ -4343,3 +4391,24 @@ class TestTieringOffloadingManagerWithFsTier:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
+    """A chunk promoted from a secondary tier completes through complete_write
+    and must carry a slot-checksum record, or the first lookup evicts it."""
+    num_chunks, row_bytes = 4, 16
+    region = _mock_mmap_region(num_chunks, row_bytes)
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=num_chunks, mmap_region=region)
+    view = region.create_kv_memoryview().cast("B")
+    assert primary._integrity is not None
+    key = to_keys([1])[0]
+    out = primary.prepare_write([key], _CTX)
+    assert out is not None
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    start = int(out.store_spec.chunk_ids[0]) * row_bytes
+    view[start : start + row_bytes] = b"\x07" * row_bytes
+    primary.complete_write(out.keys_to_store, _CTX)
+    assert key in primary._integrity
+    assert primary.lookup(key, ReqContext(req_id="promoted")) is LookupResult.HIT
+    stored = bytes(view[start : start + row_bytes])
+    assert primary.verify_stored_slot(key, stored) is True
