@@ -1,6 +1,6 @@
 # Build:    mkdir -p forks \
 #             && git diff a7969e711d0c HEAD -- vllm/ > forks/v0.35.0z-qwen4.patch \
-#             && docker build -t zankich/vllm-openai:0.35.0z-qwen4-rc4 -f Dockerfile .
+#             && docker build -t zankich/vllm-openai:0.35.0z-qwen4-rc5 -f Dockerfile .
 
 # Step 0: build the Rust frontend from this branch's rust/ tree. The
 # base image ships the nightly's vllm-rs, which lacks the fork's
@@ -9,7 +9,7 @@
 FROM rust:1.95-bookworm AS vllm-rs
 COPY rust /src/rust
 RUN cd /src/rust \
-    && VLLM_RS_BUILD_VERSION=0.35.0z-qwen4-rc4 cargo build --release --locked \
+    && VLLM_RS_BUILD_VERSION=0.35.0z-qwen4-rc5 cargo build --release --locked \
         --manifest-path src/cmd/Cargo.toml --bin vllm-rs --features native-tls-vendored \
     && cp target/release/vllm-rs /vllm-rs
 
@@ -34,7 +34,7 @@ COPY --from=vllm-rs /vllm-rs /tmp/vllm-rs
 RUN SITE="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).parent)')" \
     && install -m 0755 /tmp/vllm-rs "$SITE/vllm-rs" \
     && rm /tmp/vllm-rs \
-    && test "$(vllm-rs --version)" = "vllm-rs 0.35.0z-qwen4-rc4"
+    && test "$(vllm-rs --version)" = "vllm-rs 0.35.0z-qwen4-rc5"
 
 # Step 3: audio serving deps; the base image already ships
 # libsndfile1, soundfile's system dep. torch 2.14.0 pins
@@ -73,9 +73,9 @@ p = pathlib.Path(importlib.util.find_spec("vllm").origin).parent / "_version.py"
 src = p.read_text(encoding="utf-8")
 old = "__version__ = version = '0.35.0rc1.dev714+ga7969e711'"
 assert old in src, f"unexpected _version.py: {src!r}"
-src = src.replace(old, "__version__ = version = '0.35.0z-qwen4-rc4'")
+src = src.replace(old, "__version__ = version = '0.35.0z-qwen4-rc5'")
 p.write_text(src, encoding="utf-8")
-print("stamped: vllm.__version__ = 0.35.0z-qwen4-rc4")
+print("stamped: vllm.__version__ = 0.35.0z-qwen4-rc5")
 PY
 
 # Step 4: verify the fork patches actually landed (fail the build if not).
@@ -156,7 +156,7 @@ assert fi_version == "0.7.6.post1", (
 # the base build's.
 import vllm
 print("fork version:", vllm.__version__)
-assert vllm.__version__ == "0.35.0z-qwen4-rc4", (
+assert vllm.__version__ == "0.35.0z-qwen4-rc5", (
     f"version stamp lost: {vllm.__version__}"
 )
 

@@ -20,7 +20,7 @@ git log a7969e711d0c..HEAD --stat       # full delta of the nightly
 Pre-built images: [zankich/vllm-openai on Docker Hub](https://hub.docker.com/r/zankich/vllm-openai/tags).
 Each `vX.Y.Zz` tag is built from the matching branch tip with the root
 `Dockerfile`; `latest` tracks the newest `z` tag. This branch builds
-`zankich/vllm-openai:0.35.0z-qwen4-rc4` with the same `Dockerfile` on
+`zankich/vllm-openai:0.35.0z-qwen4-rc5` with the same `Dockerfile` on
 the nightly base image. Its rc images stay local until the GPU
 verification listed in the tables passes, and no `0.35.0z` or `latest`
 tag is moved for them.
