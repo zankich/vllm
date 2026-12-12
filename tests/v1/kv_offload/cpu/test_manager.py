@@ -2822,6 +2822,38 @@ def test_prepare_load_raises_on_vanished_key_before_consuming(caplog):
     )
 
 
+def test_reset_then_pending_restore_raises_vanished():
+    """A key re-stored after a reset but still pending at the earlier
+    request's load is a different chunk, so the load fails as vanished
+    before any key takes a reference."""
+    from vllm.v1.kv_offload.base import OffloadKeyVanishedError
+
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=4)
+    kept, pending = to_keys([110, 111])
+    ctx_a = make_req_context(req_id="req-a")
+    store_and_complete(manager, [kept, pending], _EMPTY_REQ_CTX, write_slot)
+    assert manager.lookup(kept, ctx_a) is LookupResult.HIT
+    assert manager.lookup(pending, ctx_a) is LookupResult.HIT
+
+    manager.reset_cache()
+    writer = make_req_context(req_id="writer")
+    store_and_complete(manager, [kept], writer, write_slot)
+    out = manager.prepare_store([pending], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None and out.keys_to_store == [pending]
+    def ref_cnt(key):
+        chunk = manager._policy.get(key)
+        assert chunk is not None
+        return chunk.ref_cnt
+
+    pending_ref_cnt = ref_cnt(pending)
+
+    with pytest.raises(OffloadKeyVanishedError) as excinfo:
+        manager.prepare_load([kept, pending], ctx_a)
+    assert excinfo.value.key == pending
+    assert ref_cnt(kept) == 0
+    assert ref_cnt(pending) == pending_ref_cnt
+
+
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
 def test_rejected_after_load_finish_tolerates_vanished_key(cache_policy):
     """A key this request already loaded can still be evicted by a later

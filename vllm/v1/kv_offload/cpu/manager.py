@@ -358,11 +358,13 @@ class CPUOffloadingManager(OffloadingManager):
         # Callers pass keys this step's lookup already confirmed, but a key
         # carries no reference between its confirming lookup and this call:
         # another request's corruption rejection or an idle-chunk eviction
-        # can remove it inside that window. Signal the vanished key before
+        # can remove it inside that window. A pending key here is a different
+        # chunk stored after a reset. Signal the vanished key before
         # consuming any key, so earlier keys keep their ref_cnt and the
         # connector can fail the load as a whole.
         for key in keys:
-            if self._policy.get(key) is None:
+            chunk = self._policy.get(key)
+            if chunk is None or not chunk.is_ready:
                 logger.warning(
                     "CPU offload tier: key %.16s vanished before its load "
                     "(evicted after this request's lookup confirmed it); "
@@ -374,7 +376,6 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             chunk = self._policy.get(key)
             assert chunk is not None, f"Chunk {key!r} not found in cache"
-            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
                 self._mark_demand(chunk, monotonic())
             if chunk.ref_cnt == 0:
