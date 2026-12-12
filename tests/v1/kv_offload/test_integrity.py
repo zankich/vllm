@@ -29,6 +29,33 @@ def test_block_checksum_binds_key_and_payload():
     )
 
 
+_SLICE = integrity._SLICE_BYTES
+# Three full slices and a partial last one.
+_SLOT_LEN = 3 * _SLICE + _SLICE // 2
+
+
+@pytest.mark.parametrize(
+    "offset", [0, _SLICE - 1, _SLICE, 2 * _SLICE + 7, 3 * _SLICE, _SLOT_LEN - 1]
+)
+def test_slot_checksum_detects_a_byte_flip_in_any_slice(offset):
+    payload = bytearray(os.urandom(_SLOT_LEN))
+    clean = integrity.slot_checksum(b"k1", memoryview(payload))
+    assert len(clean) == 16
+    assert clean == integrity.slot_checksum(b"k1", bytes(payload))
+    payload[offset] ^= 0x01
+    assert integrity.slot_checksum(b"k1", memoryview(payload)) != clean
+
+
+@pytest.mark.parametrize("size", [7, _SLOT_LEN])
+def test_slot_checksum_binds_key(size):
+    payload = os.urandom(size)
+    assert integrity.slot_checksum(b"k1", payload) != integrity.slot_checksum(
+        b"k2", payload
+    )
+    # the key length prefix keeps (ab, c) and (a, bc) apart
+    assert integrity.slot_checksum(b"ab", b"c") != integrity.slot_checksum(b"a", b"bc")
+
+
 def test_write_then_read_record_roundtrips(tmp_path):
     path = tmp_path / "blk.bin"
     path.write_bytes(b"x" * 64)

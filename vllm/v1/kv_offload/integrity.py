@@ -24,6 +24,7 @@ import errno
 import hashlib
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 from vllm.logger import init_logger
 
@@ -34,6 +35,15 @@ XATTR_NAME = "user.vllm_kv_integrity"
 _MAGIC = b"KVMI"
 _VERSION = 1
 _HEADER = struct.Struct("<4sBH16s")  # magic, version, key length, checksum
+
+# Slot checksums hash fixed slices in parallel; hashlib releases the GIL for
+# large buffers. SHA-NI does not scale past physical cores, so a few workers
+# capture the speedup without crowding the engine's other threads.
+_SLICE_BYTES = 1 << 20
+_slice_pool = ThreadPoolExecutor(
+    max_workers=min(len(os.sched_getaffinity(0)), 4),
+    thread_name_prefix="kv_slot_checksum",
+)
 
 
 def probe_xattr(directory: str) -> None:
@@ -71,6 +81,26 @@ def block_checksum(key: bytes, payload: bytes | memoryview) -> bytes:
     h.update(len(key).to_bytes(8, "big"))
     h.update(key)
     h.update(payload)
+    return h.digest()[:16]
+
+
+def _sha256(data: memoryview) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def slot_checksum(key: bytes, payload: bytes | memoryview) -> bytes:
+    """Bind an in-memory slot's payload to its key.
+
+    Never persisted, unlike `block_checksum`: the digest of the key and the
+    per-slice digests, so a large slot hashes on several cores.
+    """
+    view = memoryview(payload)
+    slices = [view[i : i + _SLICE_BYTES] for i in range(0, len(view), _SLICE_BYTES)]
+    h = hashlib.sha256()
+    h.update(len(key).to_bytes(8, "big"))
+    h.update(key)
+    for digest in _slice_pool.map(_sha256, slices):
+        h.update(digest)
     return h.digest()[:16]
 
 

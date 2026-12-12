@@ -38,7 +38,7 @@ from vllm.v1.kv_offload.cpu.common import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import RetentionLeases
-from vllm.v1.kv_offload.integrity import block_checksum
+from vllm.v1.kv_offload.integrity import slot_checksum
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -164,7 +164,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _slot_checksum(self, key: OffloadKey, chunk_id: int) -> bytes:
         assert self._kv_bytes is not None
         size = len(self._kv_bytes) // self._num_chunks
-        return block_checksum(key, self._kv_bytes[chunk_id * size :][:size])
+        return slot_checksum(key, self._kv_bytes[chunk_id * size :][:size])
 
     def verify_stored_slot(
         self, key: OffloadKey, payload: bytes | memoryview
@@ -174,7 +174,7 @@ class CPUOffloadingManager(OffloadingManager):
         recorded = None if self._integrity is None else self._integrity.get(key)
         if recorded is None:
             return None
-        return block_checksum(key, payload) == recorded
+        return slot_checksum(key, payload) == recorded
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:

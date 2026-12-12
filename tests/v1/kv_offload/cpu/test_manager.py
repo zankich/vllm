@@ -3466,14 +3466,14 @@ def test_lookup_hashes_each_key_once_per_request(monkeypatch):
     store_and_complete(manager, keys, _EMPTY_REQ_CTX, write_slot)
 
     calls = 0
-    real = manager_module.block_checksum
+    real = manager_module.slot_checksum
 
     def counting(key, payload):
         nonlocal calls
         calls += 1
         return real(key, payload)
 
-    monkeypatch.setattr(manager_module, "block_checksum", counting)
+    monkeypatch.setattr(manager_module, "slot_checksum", counting)
 
     ctx_a = make_req_context(req_id="req-a")
     for _ in range(3):
