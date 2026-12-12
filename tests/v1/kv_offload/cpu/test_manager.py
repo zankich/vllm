@@ -2840,6 +2840,7 @@ def test_reset_then_pending_restore_raises_vanished():
     store_and_complete(manager, [kept], writer, write_slot)
     out = manager.prepare_store([pending], writer, trigger=StoreTrigger.ON_COMPUTE)
     assert out is not None and out.keys_to_store == [pending]
+
     def ref_cnt(key):
         chunk = manager._policy.get(key)
         assert chunk is not None
