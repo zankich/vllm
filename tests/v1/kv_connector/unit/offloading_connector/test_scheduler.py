@@ -2523,6 +2523,39 @@ def test_prepare_load_vanished_key_is_reported_as_failed_load():
 
 
 @pytest.mark.cpu_test
+def test_sync_load_vanished_key_fails_loudly():
+    """A sync load's request runs this step on the unloaded KV, which a
+    failed receive cannot undo: a vanished key fails loudly instead."""
+    scheduler = _make_partial_tail_scheduler()
+    scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
+    assert "req" in scheduler._current_batch_sync_loads
+
+    def vanished(keys, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    scheduler.manager.prepare_load = vanished  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="req"):
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(31), KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=28,
+        )
+
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.failed_loads == set()
+
+
+@pytest.mark.cpu_test
 def test_partial_lookup_returns_zero_without_stored_tail():
     scheduler = _make_partial_tail_scheduler()
     _, req_status = _make_anchored_partial_tail_request(
