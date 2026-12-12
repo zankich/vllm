@@ -362,16 +362,29 @@ class FileSystemTierManager(SecondaryTierManager):
                         integrity.remove_block(path, "storage-id")
                         removed.append(key)
                         raise OSError(f"storage identity changed for {path}")
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
+                load_failure: OSError | None = None
+                try:
+                    batch_load_block(
+                        paths,
+                        self._primary_kv_view,
+                        offsets,
+                        self._block_size,
+                        self._use_o_direct,
+                    )
+                except OSError as exc:
+                    load_failure = exc
+                # Post-check every block that was read, including the prefix
+                # of a batch that failed partway: its bytes must match the
+                # record before it is kept.
+                loaded = (
+                    len(paths)
+                    if load_failure is None
+                    else getattr(load_failure, "num_succeeded", 0)
                 )
-                # Post-check: the bytes just read must match the record.
                 view_b = self._primary_kv_view.cast("B")
-                for i, (path, key, offset) in enumerate(zip(paths, keys, offsets)):
+                for i, (path, key, offset) in enumerate(
+                    zip(paths[:loaded], keys[:loaded], offsets[:loaded])
+                ):
                     record = integrity.read_record(path)
                     if record is None or not (
                         record[0] == bytes(key)
@@ -388,6 +401,8 @@ class FileSystemTierManager(SecondaryTierManager):
                         # and are kept, per the partial-keep contract.
                         failure.num_succeeded = i  # type: ignore[attr-defined]
                         raise failure
+                if load_failure is not None:
+                    raise load_failure
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this

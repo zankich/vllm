@@ -1629,6 +1629,42 @@ def test_postcheck_failure_keeps_verified_prefix(fs_tier):
     assert tier.lookup(key(1), ctx) == LookupResult.MISS
 
 
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_partial_load_failure_does_not_keep_unverified_prefix(
+    fs_tier_with_events, monkeypatch, use_c_ext
+):
+    """A batch that fails partway still verifies the blocks it read: block 0
+    holds wrong bytes under its own key's record and block 1 is truncated, so
+    the short read must not leave block 0 served as a loaded block."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    tier = fs_tier_with_events
+    keys = [key(0), key(1)]
+    tier.submit_store(make_job(1, keys, [0, 1]))
+    assert all(r.success for r in drain(tier))
+    list(tier.take_events())
+    path0, path1 = (tier.file_mapper.get_file_name(k) for k in keys)
+    with open(path0, "r+b") as f:
+        f.write(b"\x01" * os.path.getsize(path0))
+    with open(path1, "wb") as f:
+        f.write(b"x" * 10)
+
+    ctx = ReqContext(req_id="partial-unverified")
+    assert lookup_and_wait(tier, keys, ctx=ctx) == [LookupResult.HIT] * 2
+    tier.submit_load(make_job(2, keys, [2, 3], is_promotion=True))
+    result = drain(tier)[0]
+    assert not result.success
+    assert not result.successful_keys, "unverified block 0 must not be kept"
+    assert not os.path.exists(path0), "the tampered block is removed"
+    events = list(tier.take_events())
+    assert [e.removed for e in events] == [True]
+    assert list(events[0].keys) == [key(0)]
+
+
 def test_integrity_removal_emits_removed_event(fs_tier_with_events, caplog):
     """The pruner feed must learn that a mismatch-removed key died: one
     OffloadingEvent(removed=True) per failed load job carrying the removed
