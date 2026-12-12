@@ -1296,7 +1296,14 @@ class OffloadingConnectorScheduler:
 
         try:
             src_spec = self.manager.prepare_load(keys_to_load, req_status.req_context)
-        except OffloadKeyVanishedError:
+        except OffloadKeyVanishedError as err:
+            if sync_load:
+                # The request already ran this step on the unloaded KV,
+                # which failed_recving cannot undo.
+                raise RuntimeError(
+                    f"KV offload sync load for request {request.request_id} "
+                    "failed: its key vanished"
+                ) from err
             # The base scheduler parks the request in WAITING_FOR_REMOTE_KVS
             # and kv_load_failure_policy decides its fate once the workers
             # report the failed receive.
