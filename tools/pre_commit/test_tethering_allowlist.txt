@@ -184,3 +184,4 @@ tests/models/ergo/nvidia/specialized_decode/test_kernels.py  # SM100 CuTe DSL ke
 # Fork-local suites: no upstream Buildkite job collects them.
 tests/v1/distributed/test_custom_allreduce_group_policy.py  # fork-local suite, not collected by any Buildkite job
 tests/v1/platforms/test_cuda_fully_connected_p2p.py  # fork-local suite, not collected by any Buildkite job
+tests/models/qwen4_exp/test_qsa_fp8_kv.py  # fork-local suite, not collected by any Buildkite job
