@@ -34,26 +34,43 @@ _SLICE = integrity._SLICE_BYTES
 _SLOT_LEN = 3 * _SLICE + _SLICE // 2
 
 
+@pytest.fixture(scope="module")
+def pool():
+    pool = integrity.new_slot_checksum_pool()
+    yield pool
+    pool.shutdown()
+
+
 @pytest.mark.parametrize(
     "offset", [0, _SLICE - 1, _SLICE, 2 * _SLICE + 7, 3 * _SLICE, _SLOT_LEN - 1]
 )
-def test_slot_checksum_detects_a_byte_flip_in_any_slice(offset):
+def test_slot_checksum_detects_a_byte_flip_in_any_slice(pool, offset):
     payload = bytearray(os.urandom(_SLOT_LEN))
-    clean = integrity.slot_checksum(b"k1", memoryview(payload))
+    clean = integrity.slot_checksum(b"k1", memoryview(payload), pool)
     assert len(clean) == 16
-    assert clean == integrity.slot_checksum(b"k1", bytes(payload))
+    assert clean == integrity.slot_checksum(b"k1", bytes(payload), pool)
     payload[offset] ^= 0x01
-    assert integrity.slot_checksum(b"k1", memoryview(payload)) != clean
+    assert integrity.slot_checksum(b"k1", memoryview(payload), pool) != clean
 
 
-@pytest.mark.parametrize("size", [7, _SLOT_LEN])
-def test_slot_checksum_binds_key(size):
+@pytest.mark.parametrize("prefix_len", [2 * _SLICE, _SLOT_LEN - 1])
+def test_slot_checksum_detects_truncation(pool, prefix_len):
+    payload = os.urandom(_SLOT_LEN)
+    assert integrity.slot_checksum(
+        b"k1", payload[:prefix_len], pool
+    ) != integrity.slot_checksum(b"k1", payload, pool)
+
+
+@pytest.mark.parametrize("size", [0, 7, _SLOT_LEN])
+def test_slot_checksum_binds_key(pool, size):
     payload = os.urandom(size)
-    assert integrity.slot_checksum(b"k1", payload) != integrity.slot_checksum(
-        b"k2", payload
+    assert integrity.slot_checksum(b"k1", payload, pool) != integrity.slot_checksum(
+        b"k2", payload, pool
     )
     # the key length prefix keeps (ab, c) and (a, bc) apart
-    assert integrity.slot_checksum(b"ab", b"c") != integrity.slot_checksum(b"a", b"bc")
+    assert integrity.slot_checksum(b"ab", b"c", pool) != integrity.slot_checksum(
+        b"a", b"bc", pool
+    )
 
 
 def test_write_then_read_record_roundtrips(tmp_path):

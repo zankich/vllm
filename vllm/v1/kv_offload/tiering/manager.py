@@ -276,8 +276,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
-        self._kv_bytes = self._kv_memoryview.cast("B")
-        self._integrity = {}
+        self._arm_integrity(self._kv_memoryview.cast("B"))
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext

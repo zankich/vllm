@@ -3,6 +3,7 @@
 import math
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
@@ -38,7 +39,7 @@ from vllm.v1.kv_offload.cpu.common import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import RetentionLeases
-from vllm.v1.kv_offload.integrity import slot_checksum
+from vllm.v1.kv_offload.integrity import new_slot_checksum_pool, slot_checksum
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -114,6 +115,7 @@ class CPUOffloadingManager(OffloadingManager):
         # ready chunk. Corruption before the record is taken is not detectable.
         self._kv_bytes: memoryview | None = None
         self._integrity: dict[OffloadKey, bytes] | None = None
+        self._checksum_pool: ThreadPoolExecutor | None = None
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -161,10 +163,18 @@ class CPUOffloadingManager(OffloadingManager):
             self._integrity.pop(key, None)
         self._free_list.append(chunk.chunk_id)
 
+    def _arm_integrity(self, kv_bytes: memoryview) -> None:
+        """Checksum every completed store over *kv_bytes*, the tier's slots."""
+        self._kv_bytes = kv_bytes
+        self._integrity = {}
+        self._checksum_pool = new_slot_checksum_pool()
+
     def _slot_checksum(self, key: OffloadKey, chunk_id: int) -> bytes:
-        assert self._kv_bytes is not None
+        assert self._kv_bytes is not None and self._checksum_pool is not None
         size = len(self._kv_bytes) // self._num_chunks
-        return slot_checksum(key, self._kv_bytes[chunk_id * size :][:size])
+        return slot_checksum(
+            key, self._kv_bytes[chunk_id * size :][:size], self._checksum_pool
+        )
 
     def verify_stored_slot(
         self, key: OffloadKey, payload: bytes | memoryview
@@ -174,7 +184,8 @@ class CPUOffloadingManager(OffloadingManager):
         recorded = None if self._integrity is None else self._integrity.get(key)
         if recorded is None:
             return None
-        return slot_checksum(key, payload) == recorded
+        assert self._checksum_pool is not None
+        return slot_checksum(key, payload, self._checksum_pool) == recorded
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -846,6 +857,12 @@ class CPUOffloadingManager(OffloadingManager):
 
         self._free_list.clear()
         self._num_allocated_chunks = 0
+
+    @override
+    def shutdown(self) -> None:
+        if self._checksum_pool is not None:
+            self._checksum_pool.shutdown()
+            self._checksum_pool = None
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:

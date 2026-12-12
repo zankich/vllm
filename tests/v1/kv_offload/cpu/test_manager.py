@@ -3296,8 +3296,7 @@ def make_armed_integrity_manager(
     manager = make_cpu_manager(num_chunks=num_chunks, **kwargs)
     buf = np.zeros(num_chunks * chunk_size, dtype=np.uint8)
     view = memoryview(buf)
-    manager._kv_bytes = view
-    manager._integrity = {}
+    manager._arm_integrity(view)
 
     def write_slot(chunk_id: int, key: int) -> None:
         view[chunk_id * chunk_size : (chunk_id + 1) * chunk_size] = bytes(
@@ -3414,6 +3413,20 @@ def test_integrity_silent_without_memoryview():
     assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
 
 
+def test_checksum_pool_exists_only_while_armed():
+    """Only an armed manager owns hashing threads, and shutdown, which may
+    run more than once, stops them."""
+    assert make_cpu_manager(num_chunks=2)._checksum_pool is None
+    manager, _, _ = make_armed_integrity_manager(num_chunks=2)
+    pool = manager._checksum_pool
+    assert pool is not None
+    manager.shutdown()
+    manager.shutdown()
+    assert manager._checksum_pool is None
+    with pytest.raises(RuntimeError):
+        pool.submit(int)
+
+
 def test_integrity_verification_once_per_request_context():
     """Scheduler-thread cost bound: a request verifies each key's bytes on
     its first lookup and trusts that verdict for the request's lifetime;
@@ -3468,10 +3481,10 @@ def test_lookup_hashes_each_key_once_per_request(monkeypatch):
     calls = 0
     real = manager_module.slot_checksum
 
-    def counting(key, payload):
+    def counting(key, payload, pool):
         nonlocal calls
         calls += 1
-        return real(key, payload)
+        return real(key, payload, pool)
 
     monkeypatch.setattr(manager_module, "slot_checksum", counting)
 
