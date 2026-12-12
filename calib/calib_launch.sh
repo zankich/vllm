@@ -11,7 +11,8 @@
 #   deployment's served name, port and tensor-parallel size (no defaults: a
 #   silent default fires traffic at the wrong server). CALIB_HOST is the bind
 #   address, localhost unless set; the traffic script reads the same variable.
-#   The GPUs are whatever CUDA_VISIBLE_DEVICES the caller exports.
+#   Workers bind the first TP devices visible through the CUDA_VISIBLE_DEVICES
+#   the caller exports.
 #   mkdir -p /tmp/qsa-calib-dumps
 #   VENV=.venv CKPT=<ckpt> CHAT_TEMPLATE=<tpl> COLLECT=/tmp/qsa-calib-dumps \
 #     MODEL_NAME=<served-model-name> PORT=<port> TP=<tp> bash calib/calib_launch.sh

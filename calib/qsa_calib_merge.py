@@ -25,9 +25,10 @@ calib/qsa_calib_traffic.py (the depth ladder plus two image prompts, then
 a flush phase). Each TP rank writes <dir>/qsa_absmax_rank<r>.json.
 
 Why MTP must be off while collecting: the collector also sees the draft
-head's own QSA layer, but the sidecar loader applies scales to the target
-model and rejects unknown layer names, so a dump taken with MTP on yields
-a sidecar it will not load. The draft QSA layer runs at scale 1.0 in the
+head's own QSA layer, so a dump taken with MTP on holds one layer more than
+the target model has and the --layers count check below rejects it. The
+sidecar loader would skip a name it does not hold, so this check is the
+guard. The draft QSA layer runs at scale 1.0 in the
 served configuration; the clip counter logs by full layer name, so it
 would show under its own name.
 
