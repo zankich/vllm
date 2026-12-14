@@ -11,6 +11,7 @@ import torch
 from tests.v1.core.utils import (
     get_kv_cache_configs,
     hisparse_pp_vllm_config,
+    qfn_hisparse_workers,
     qsa_hisparse_stage,
     with_hisparse_derived_layers,
 )
@@ -716,6 +717,47 @@ def test_hisparse_offload_chunks_sized_by_largest_stage(monkeypatch):
     assert stage_1_side.worker_kv_bytes_per_block == (
         scheduler_side.worker_kv_bytes_per_block
     )
+
+
+def test_hisparse_offload_row_holds_one_group_block(monkeypatch):
+    """A CPU chunk holds the blocks of one offloaded group, and the HiSparse device
+    groups overlay one pool block, so a row is as wide as the largest block one
+    offloaded group holds on any stage, not the sum over groups. On the QFN shape
+    the indexer and Mamba groups are offloaded: 20 Mamba states of 512 B on stage 0
+    are the widest block, against six indexer pages of 1536 B on each stage."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    configs = get_kv_cache_configs(
+        vllm_config, qfn_hisparse_workers(vllm_config), [2**30] * 4
+    )
+    scheduler_kv_cache_config = generate_scheduler_kv_cache_config(configs)
+    pipeline_stages = get_pipeline_stages(vllm_config, configs)
+    for kv_cache_config in (*configs, scheduler_kv_cache_config):
+        kv_cache_config.pipeline_stages = pipeline_stages
+
+    rows = [
+        build_offloading_config(vllm_config, kv_cache_config)
+        for kv_cache_config in (scheduler_kv_cache_config, *configs)
+    ]
+    group_ids = [group.group_id for group in rows[0].groups]
+    largest_group_block = max(
+        config.kv_cache_groups[group_id].page_size_bytes
+        for config in configs
+        for group_id in group_ids
+    )
+    assert len(group_ids) == 2
+    assert largest_group_block == 20 * 512
+    assert {row.worker_kv_bytes_per_block for row in rows} == {largest_group_block}
 
 
 def test_zero_blocks_skips_tensor_layout_validation():

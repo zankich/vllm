@@ -921,17 +921,18 @@ def test_register_mamba_cache_block_stride_exceeds_page():
     assert not cache[:3].any() and not cache[4:].any()
 
 
-def test_register_hisparse_blnhc_group_addresses_whole_blocks():
-    """A GQA sparse model runs HiSparse on the BLNHC layout, and the HMA slab
-    rounds a device block's stride up to whole hot-cache rows, so an indexer
-    layer's page is smaller than its block stride. Under HiSparse every layer
-    keeps its own transfer region, and each region's rows must step by that
-    stride: stepping by the page would read into the previous block's rounding
-    gap. Built on CPU so the addressing rule is checked wherever the suite runs.
+def test_register_hisparse_groups_overlay_one_pool_block():
+    """HiSparse device groups overlay one pool block, which a block ID gives to one
+    group at a time, and a CPU chunk holds the blocks of one group. The worker
+    offloads each group's span of the block from the block start through one
+    region as wide as the largest span, so the groups share every chunk row. The
+    HMA slab rounds the block stride up past the pages, so the region's rows must
+    step by that stride. Built on CPU so the addressing rule is checked wherever
+    the suite runs.
     """
     from vllm.v1.worker.utils import allocate_kv_cache
 
-    spec = MLAAttentionSpec(
+    indexer_spec = MLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=16,
@@ -939,23 +940,35 @@ def test_register_hisparse_blnhc_group_addresses_whole_blocks():
         tokens_per_state=4,
         cache_role=SparseCacheRole.INDEXER,
     )
-    page = spec.page_size_bytes
-    block_stride = page + 64
-    layer_names = ["indexer.0", "indexer.1"]
+    state_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    indexer_layers = ["indexer.0", "indexer.1"]
+    indexer_span = len(indexer_layers) * indexer_spec.page_size_bytes
+    state_span = state_spec.page_size_bytes
+    block_stride = state_span + 64
+    size = NUM_BLOCKS * block_stride
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=len(layer_names) * NUM_BLOCKS * block_stride,
-                layers=layer_names,
-                layer_stride=NUM_BLOCKS * block_stride,
+                size=size,
+                layers=indexer_layers,
+                layer_stride=indexer_spec.page_size_bytes,
                 block_stride=block_stride,
-            )
+            ),
+            KVCacheTensor(
+                size=size,
+                layers=["state"],
+                layer_stride=state_span,
+                block_stride=block_stride,
+            ),
         ],
         kv_cache_groups=[
             make_kv_cache_group(
-                layer_names, spec, role=KVCacheGroupRole.HISPARSE_INDEXER
-            )
+                indexer_layers, indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER
+            ),
+            make_kv_cache_group(["state"], state_spec),
         ],
         kv_cache_layout=KVCacheLayout.BLNHC.name,
         hisparse_host_num_blocks=4,
@@ -970,18 +983,17 @@ def test_register_hisparse_blnhc_group_addresses_whole_blocks():
     worker.register_kv_caches(kv_caches)
 
     canonical = offloading_spec.get_worker.call_args[0][0]
-    # One region per layer, both of them the indexer group's.
-    assert len(canonical.tensors) == 2
-    assert [len(refs) for refs in canonical.group_data_refs] == [2]
-    for canonical_tensor in canonical.tensors:
-        assert canonical_tensor.page_size_bytes == page
-        assert canonical_tensor.tensor.stride(0) == block_stride
+    (region,) = canonical.tensors
+    assert region.page_size_bytes == state_span
+    assert region.tensor.stride(0) == block_stride
+    assert [
+        [(ref.tensor_idx, ref.page_size_bytes) for ref in refs]
+        for refs in canonical.group_data_refs
+    ] == [[(0, indexer_span)], [(0, state_span)]]
 
-    # Row b of a layer's region is block b of that layer and nothing else.
-    written = dict(zip(layer_names, (3, 2)))
-    for tensor_idx, layer_name in enumerate(layer_names):
-        canonical.tensors[tensor_idx].tensor[written[layer_name]] = 1
-    for layer_name, block in written.items():
+    # Row b of the region is block b of every layer of both groups, nothing else.
+    region.tensor[3] = 1
+    for layer_name in (*indexer_layers, "state"):
         rows = kv_caches[layer_name]
         touched = [bool((rows[b] != 0).any()) for b in range(NUM_BLOCKS)]
-        assert touched == [b == block for b in range(NUM_BLOCKS)]
+        assert touched == [b == 3 for b in range(NUM_BLOCKS)]

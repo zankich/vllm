@@ -23,7 +23,7 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     new_mla_spec,
     new_sliding_window_layer,
-    qsa_hisparse_layer_configs,
+    qfn_hisparse_workers,
     qsa_hisparse_stage,
     sliding_window_layer,
     uniform_spec,
@@ -333,33 +333,6 @@ def test_hisparse_pp_stages_share_one_host_block_count(monkeypatch):
     generate_scheduler_kv_cache_config(configs)
 
 
-def qfn_hisparse_stage(
-    source_layers: list[int],
-    mamba_layers: list[int],
-    mtp_layer: int | None,
-) -> list[dict[str, KVCacheLayerConfig]]:
-    """One pipeline stage of the production-like QSA shape, on its two TP ranks:
-    16-token blocks, one of the model's two KV heads per rank, head size 32, bf16,
-    a 64-wide top-k buffer, 16-dimension indexers holding four tokens per state,
-    and a 128-wide linear-attention state. Every value here sets a page size. The
-    state makes the Mamba group's page 18432 B, the hot group page limit, which
-    nine of the 2048 B hot pages fit: the shape's 13 sources need two hot groups."""
-    return qsa_hisparse_layer_configs(
-        source_layers,
-        source_layers,
-        mamba_layers,
-        mtp_layer,
-        block_size=16,
-        num_kv_heads=1,
-        total_num_kv_heads=2,
-        head_size=32,
-        topk_buffer_width=64,
-        indexer_head_size=16,
-        indexer_tokens_per_state=4,
-        mamba_state_size=128,
-    )
-
-
 def test_hisparse_qfn_shape_groups_span_both_stages(monkeypatch):
     """A QSA model of 48 layers with indexers and linear attention, split 0-25 and
     26-47 plus the draft layer, keeps a layer of every HiSparse device group on
@@ -380,18 +353,7 @@ def test_hisparse_qfn_shape_groups_span_both_stages(monkeypatch):
         index_topk=128,
         total_num_kv_heads=2,
     )
-    # Sources and their indexers on every 4th layer, linear attention on the rest.
-    sources = [index for index in range(48) if index % 4 == 3]
-    mamba = [index for index in range(48) if index % 4 != 3]
-    stage_layers = [
-        (sources[:6], mamba[:20], None),  # layers 0-25
-        (sources[6:], mamba[20:], 48),  # layers 26-47 and the draft source
-    ]
-    workers = [
-        with_hisparse_derived_layers(vllm_config, layers)
-        for source_layers, mamba_layers, mtp_layer in stage_layers
-        for layers in qfn_hisparse_stage(source_layers, mamba_layers, mtp_layer)
-    ]
+    workers = qfn_hisparse_workers(vllm_config)
 
     configs = get_kv_cache_configs(vllm_config, workers, [2**30] * 4)
 

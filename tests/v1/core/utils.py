@@ -604,6 +604,49 @@ def qsa_hisparse_stage(
     )
 
 
+def qfn_hisparse_stage(
+    source_layers: list[int],
+    mamba_layers: list[int],
+    mtp_layer: int | None,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of the production-like QSA shape, on its two TP ranks:
+    16-token blocks, one of the model's two KV heads per rank, head size 32, bf16,
+    a 64-wide top-k buffer, 16-dimension indexers holding four tokens per state,
+    and a 128-wide linear-attention state. Every value here sets a page size. The
+    state makes the Mamba group's page 18432 B, the hot group page limit, which
+    nine of the 2048 B hot pages fit: the shape's 13 sources need two hot groups."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        source_layers,
+        mamba_layers,
+        mtp_layer,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=64,
+        indexer_head_size=16,
+        indexer_tokens_per_state=4,
+        mamba_state_size=128,
+    )
+
+
+def qfn_hisparse_workers(
+    vllm_config: VllmConfig,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """The four TP2 x PP2 workers of a 48-layer QSA model: sources and their
+    indexers on every 4th layer, linear attention on the rest, split 0-25 and
+    26-47 plus the draft source."""
+    sources = [index for index in range(48) if index % 4 == 3]
+    mamba = [index for index in range(48) if index % 4 != 3]
+    stage_layers = [(sources[:6], mamba[:20], None), (sources[6:], mamba[20:], 48)]
+    return [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for source_layers, mamba_layers, mtp_layer in stage_layers
+        for layers in qfn_hisparse_stage(source_layers, mamba_layers, mtp_layer)
+    ]
+
+
 def with_hisparse_derived_layers(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:

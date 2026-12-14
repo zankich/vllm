@@ -180,19 +180,20 @@ def build_offloading_config(
             default=worker_kv_bytes_per_block,
         )
     elif kv_cache_config.num_blocks > 0:
-        # Size the row by the widest stage's share of the offloaded groups'
-        # layers, so the scheduler and every worker agree.
+        # A chunk holds one group's blocks, and the offloaded groups overlay one
+        # block: size the row by the largest group's share of the widest stage,
+        # so the scheduler and every worker agree.
         worker_kv_bytes_per_block = max(
             (
                 sum(
                     spec.page_size_bytes
-                    for _, group in selected_groups
                     for name, spec in group.global_kv_cache_specs.items()
                     if name in stage.layer_names
                 )
                 for stage in kv_cache_config.pipeline_stages
+                for _, group in selected_groups
             ),
-            default=sum(group.page_size_bytes for _, group in selected_groups),
+            default=max(group.page_size_bytes for _, group in selected_groups),
         )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
