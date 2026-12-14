@@ -24,6 +24,7 @@ from tests.v1.core.utils import (
     new_mla_spec,
     new_sliding_window_layer,
     qsa_hisparse_layer_configs,
+    qsa_hisparse_stage,
     sliding_window_layer,
     uniform_spec,
     with_hisparse_derived_layers,
@@ -295,27 +296,6 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     assert all(
         group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
         for group in hot_groups
-    )
-
-
-def qsa_hisparse_stage(
-    source_layers: list[int],
-    indexer_layers: list[int],
-    mamba_layers: list[int] | None = None,
-) -> list[dict[str, KVCacheLayerConfig]]:
-    """One pipeline stage of the QSA shape these tests share, on its two TP
-    ranks: 16-token blocks, one of the model's two KV heads per rank, head size 32,
-    bf16, and a 35-wide top-k buffer."""
-    return qsa_hisparse_layer_configs(
-        source_layers,
-        indexer_layers,
-        mamba_layers or [],
-        None,
-        block_size=16,
-        num_kv_heads=1,
-        total_num_kv_heads=2,
-        head_size=32,
-        topk_buffer_width=35,
     )
 
 

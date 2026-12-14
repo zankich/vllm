@@ -14,7 +14,7 @@ import torch
 from tests.v1.core.utils import (
     get_kv_cache_configs,
     hisparse_pp_vllm_config,
-    qsa_hisparse_layer_configs,
+    qsa_hisparse_stage,
     with_hisparse_derived_layers,
 )
 from tests.v1.kv_connector.unit.utils import (
@@ -65,7 +65,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core_client import InprocClient
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 
@@ -1611,25 +1611,6 @@ def test_multiconnector_layout_matches_hisparse_for_gqa_sparse_models(tmp_path):
     assert mla.cache_config.kv_cache_layout == "BLHNC"
 
 
-def hisparse_stage_layers(
-    source_layers: list[int],
-) -> list[dict[str, KVCacheLayerConfig]]:
-    """One pipeline stage of a QSA model, on its two TP ranks: a source layer and
-    its indexer per index, on 16-token blocks, one of the model's two KV heads per
-    rank, head size 32, bf16, and a 35-wide top-k buffer."""
-    return qsa_hisparse_layer_configs(
-        source_layers,
-        source_layers,
-        [],
-        None,
-        block_size=16,
-        num_kv_heads=1,
-        total_num_kv_heads=2,
-        head_size=32,
-        topk_buffer_width=35,
-    )
-
-
 def test_production_multiconnector_keeps_pp_deferrals(tmp_path, monkeypatch):
     """Under pipeline parallelism a step can still be writing a freed request's
     blocks while a consumer connector loads into them, so the Scheduler defers
@@ -1654,7 +1635,7 @@ def test_production_multiconnector_keeps_pp_deferrals(tmp_path, monkeypatch):
     vllm_config.kv_transfer_config = hisparse_offloading_config(str(tmp_path))
     layer_configs = [
         with_hisparse_derived_layers(vllm_config, layers)
-        for layers in hisparse_stage_layers([0, 1]) + hisparse_stage_layers([2, 3, 4])
+        for layers in qsa_hisparse_stage([0, 1]) + qsa_hisparse_stage([2, 3, 4])
     ]
     kv_cache_config = generate_scheduler_kv_cache_config(
         get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)

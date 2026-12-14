@@ -464,15 +464,10 @@ def new_kv_cache_group(
     layer_names: list[str],
     layer: KVCacheLayerConfig | KVCacheSpec,
     manager_config: ManagerConfig | None = None,
-    global_layer_names: list[str] | None = None,
     **kwargs,
 ) -> KVCacheGroup:
     """Group spec from a layer config, or from a bare spec with the default
-    manager for its type (full attention, or Mamba for `MambaSpec`).
-
-    `global_layer_names` names the layers of the whole group, for a group
-    projected onto a stage holding none of them.
-    """
+    manager for its type (full attention, or Mamba for `MambaSpec`)."""
     if isinstance(layer, KVCacheSpec):
         manager_cls = (
             MambaManager if isinstance(layer, MambaSpec) else FullAttentionManager
@@ -480,12 +475,6 @@ def new_kv_cache_group(
         layer = KVCacheLayerConfig(manager_config or manager_cls.config(), layer)
     else:
         assert manager_config is None
-    if not layer_names:
-        # A pipeline stage holding none of the group's layers.
-        kwargs.setdefault(
-            "unprojected_kv_cache_specs",
-            dict.fromkeys(global_layer_names or ["absent"], layer.spec),
-        )
     return KVCacheGroup(
         dict.fromkeys(layer_names, layer.spec),
         layer.manager_config,
@@ -589,6 +578,30 @@ def qsa_hisparse_layer_configs(
         layer_configs[f"model.layers.{mtp_layer}.self_attn"] = source_layer(draft=True)
     replicas = total_num_kv_heads // num_kv_heads
     return [dict(layer_configs) for _ in range(replicas)]
+
+
+def qsa_hisparse_stage(
+    source_layers: list[int],
+    indexer_layers: list[int] | None = None,
+    mamba_layers: list[int] | None = None,
+    block_size: int = 16,
+    mamba_state_size: int | None = None,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of a small QSA shape, on its two TP ranks: one of the
+    model's two KV heads per rank, head size 32, bf16, and a 35-wide top-k
+    buffer. The indexers default to one per source layer."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        source_layers if indexer_layers is None else indexer_layers,
+        mamba_layers or [],
+        None,
+        block_size=block_size,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=35,
+        mamba_state_size=mamba_state_size,
+    )
 
 
 def with_hisparse_derived_layers(

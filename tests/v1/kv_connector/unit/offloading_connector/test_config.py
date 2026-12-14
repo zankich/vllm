@@ -11,7 +11,7 @@ import torch
 from tests.v1.core.utils import (
     get_kv_cache_configs,
     hisparse_pp_vllm_config,
-    qsa_hisparse_layer_configs,
+    qsa_hisparse_stage,
     with_hisparse_derived_layers,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -667,23 +667,6 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
     assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
-
-
-def qsa_hisparse_stage(source_layers: list[int]) -> list[dict[str, KVCacheLayerConfig]]:
-    """One pipeline stage of the QSA shape, on its two TP ranks: 16-token blocks,
-    one of the model's two KV heads per rank, head size 32, bf16, and a 35-wide
-    top-k buffer. The stage holds a source layer and its indexer per index."""
-    return qsa_hisparse_layer_configs(
-        source_layers,
-        source_layers,
-        [],
-        None,
-        block_size=16,
-        num_kv_heads=1,
-        total_num_kv_heads=2,
-        head_size=32,
-        topk_buffer_width=35,
-    )
 
 
 def test_hisparse_offload_chunks_sized_by_largest_stage(monkeypatch):
