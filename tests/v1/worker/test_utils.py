@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import mmap
+import time
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -251,7 +252,7 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     worker.dma_stream = None
     worker.shared_host_region = None
     worker._completed_host_copy_dst_ids = []
-    worker._metrics_calls = 0
+    worker._next_metrics_time = 0.0
     worker._metrics_event = MagicMock()
     worker._metrics_pending = False
     worker.leader_runtimes = []
@@ -270,7 +271,6 @@ def _as_cache_handles(*handles: SimpleNamespace) -> list[HiSparseCacheHandle]:
 
 def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeypatch):
     worker = _make_hisparse_worker()
-    worker._metrics_calls = hisparse_worker_module._METRICS_INTERVAL - 1
     worker._metrics_pending = False
     worker._metrics_event = MagicMock()
     worker._metrics_event.query.return_value = True
@@ -303,6 +303,35 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
         "host_block_idle_before_evict_seconds": [],
         "host_block_reuse_gap_seconds": [],
     }
+
+
+def test_hisparse_worker_snapshots_counters_on_a_time_cadence(monkeypatch):
+    """Counters reach the stats log within seconds, however few steps run."""
+    worker = _make_hisparse_worker()
+    worker._metrics_event.query.return_value = True
+    group = SimpleNamespace(
+        swap_stats=torch.tensor([12, 4], dtype=torch.uint64),
+        swap_stats_host=torch.empty(2, dtype=torch.uint64),
+        stats_row_bytes=16,
+        copy_stream=MagicMock(),
+    )
+    worker.leader_runtimes = [SimpleNamespace(index_group=group)]  # type: ignore[list-item]  # runtime stand-in
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock)
+
+    assert worker.get_kv_connector_stats() is None
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.data["cache_hits"] == [12]
+    assert worker._metrics_event.record.call_count == 1
+
+    now[0] += hisparse_worker_module._METRICS_INTERVAL_S
+    group.swap_stats.copy_(torch.tensor([3, 1], dtype=torch.uint64))
+    assert worker.get_kv_connector_stats() is None
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.data["cache_misses"] == [1]
+    assert worker._metrics_event.record.call_count == 2
 
 
 def test_hisparse_row_mirrors_follow_runner_request_order():

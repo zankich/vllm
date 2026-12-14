@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -88,7 +89,7 @@ def _max_slot_mapping_staging_rows(vllm_config: VllmConfig, max_num_reqs: int) -
     )
 
 
-_METRICS_INTERVAL = 2000
+_METRICS_INTERVAL_S = 1.0
 
 
 def _get_hisparse_cache(
@@ -369,7 +370,7 @@ class HiSparseConnectorWorker:
         self._pending_transfer_events: deque[tuple[torch.Event, tuple[int, ...]]] = (
             deque()
         )
-        self._metrics_calls = 0
+        self._next_metrics_time = 0.0
         self._metrics_event = torch.Event()
         self._metrics_pending = False
         self._init_dma()
@@ -586,9 +587,9 @@ class HiSparseConnectorWorker:
             if stats.is_empty():
                 stats = None
 
-        self._metrics_calls += 1
+        now = time.monotonic()
         if (
-            self._metrics_calls % _METRICS_INTERVAL == 0
+            now >= self._next_metrics_time
             and not self._metrics_pending
             and not self.backend.is_current_stream_capturing()
         ):
@@ -601,6 +602,7 @@ class HiSparseConnectorWorker:
                 group.copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True
+            self._next_metrics_time = now + _METRICS_INTERVAL_S
         return stats
 
     def _release_completed_dma_descriptors(self) -> None:
