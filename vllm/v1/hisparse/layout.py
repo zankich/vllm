@@ -334,6 +334,34 @@ def _fill_hisparse_groups(
     ]
 
 
+def _hisparse_logical_block_bytes(
+    vllm_config: VllmConfig,
+    source_group: KVCacheGroup,
+    host_block_stride: int,
+    shared_host_pool: bool,
+) -> int:
+    """What one host block costs the engine: the whole group's layers, on every
+    rank that pins them. Stages of one pipeline divide this one figure."""
+    specs = source_group.global_kv_cache_specs
+    gqa_specs = [
+        spec for spec in specs.values() if not isinstance(spec, MLAAttentionSpec)
+    ]
+    if gqa_specs:
+        # TP splits these bytes between its ranks rather than replicating them,
+        # so the model's head count already counts each rank once.
+        total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        return sum(
+            spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
+            for spec in gqa_specs
+        )
+    if shared_host_pool:
+        return host_block_stride
+    # Replicated MLA KV, pinned by every TP rank into its own private pool.
+    return vllm_config.parallel_config.tensor_parallel_size * sum(
+        spec.page_size_bytes for spec in specs.values()
+    )
+
+
 def create_hisparse_layout(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroup],
@@ -341,6 +369,11 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (source_group,) = [group for group in groups if group.host_resident]
+    if not source_group.kv_cache_specs:
+        stage_layers = sorted({name for group in groups for name in group.layer_names})
+        raise ValueError(
+            f"Pipeline stage {stage_layers} has no HiSparse source layers."
+        )
     gqa_source_specs = [
         spec
         for spec in source_group.kv_cache_specs.values()
@@ -353,13 +386,9 @@ def create_hisparse_layout(
         source_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
-    logical_block_bytes = host_block_stride
-    if gqa_source_specs:
-        total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
-        logical_block_bytes = sum(
-            spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_source_specs
-        )
+    logical_block_bytes = _hisparse_logical_block_bytes(
+        vllm_config, source_group, host_block_stride, shared_host_pool
+    )
     host_num_blocks = host_budget // logical_block_bytes
     if host_num_blocks <= 0:
         raise ValueError("HiSparse has no allocatable host blocks.")

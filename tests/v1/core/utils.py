@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -18,6 +20,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.attention import HiSparseConfig
 from vllm.config.model import RunnerOption
 from vllm.config.scheduler import SchedulerPolicy
 from vllm.multimodal.inputs import (
@@ -34,9 +37,12 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    HiSparseHotManager,
+    HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -47,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -511,3 +518,125 @@ def get_kv_cache_configs(
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def qsa_hisparse_layer_configs(
+    source_layers: list[int],
+    indexer_layers: list[int],
+    mamba_layers: list[int],
+    mtp_layer: int | None,
+    block_size: int,
+    num_kv_heads: int,
+    total_num_kv_heads: int,
+    head_size: int,
+    topk_buffer_width: int,
+    indexer_head_size: int = 16,
+    indexer_tokens_per_state: int = 4,
+    mamba_state_size: int | None = None,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage's HiSparse layer configs, one dict per TP rank.
+
+    The index lists name the layers this stage holds: the sparse attention
+    sources, their MLA indexers, and the linear-attention state. `mtp_layer` adds
+    the draft sparse source of the stage that holds it. Every TP rank of a stage
+    reports the same layers, one rank per `num_kv_heads` of the model's
+    `total_num_kv_heads`. Caches are bf16.
+    """
+    mamba_state_size = head_size if mamba_state_size is None else mamba_state_size
+
+    def source_layer(draft: bool = False) -> KVCacheLayerConfig:
+        return replace(
+            full_layer(
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=num_kv_heads,
+                    head_size=head_size,
+                    dtype=torch.bfloat16,
+                    cache_role=SparseCacheRole.SPARSE,
+                    topk_buffer_width=topk_buffer_width,
+                    is_index_group_leader=True,
+                )
+            ),
+            is_draft=draft,
+        )
+
+    layer_configs: dict[str, KVCacheLayerConfig] = {
+        f"model.layers.{index}.self_attn.indexer": full_layer(
+            MLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=indexer_head_size,
+                dtype=torch.bfloat16,
+                tokens_per_state=indexer_tokens_per_state,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        )
+        for index in indexer_layers
+    } | {
+        f"model.layers.{index}.linear_attn": full_layer(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((2, mamba_state_size),),
+                dtypes=(torch.bfloat16,),
+            )
+        )
+        for index in mamba_layers
+    }
+    layer_configs |= {
+        f"model.layers.{index}.self_attn": source_layer() for index in source_layers
+    }
+    if mtp_layer is not None:
+        layer_configs[f"model.layers.{mtp_layer}.self_attn"] = source_layer(draft=True)
+    replicas = total_num_kv_heads // num_kv_heads
+    return [dict(layer_configs) for _ in range(replicas)]
+
+
+def with_hisparse_derived_layers(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> dict[str, KVCacheLayerConfig]:
+    """Add the resident and hot layers a HiSparse worker reports next to the
+    source and indexer layers it holds. Without them the derived groups of a
+    pipeline stage hold no layers, unlike a real worker's report."""
+    return layer_configs | {
+        name: KVCacheLayerConfig(group.manager_config, spec)
+        for group in get_hisparse_kv_cache_groups(vllm_config, layer_configs) or []
+        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        for name, spec in group.kv_cache_specs.items()
+    }
+
+
+def hisparse_pp_vllm_config(
+    max_model_len: int,
+    host_pool_gib: float,
+    pipeline_parallel_size: int,
+    tensor_parallel_size: int,
+    index_topk: int,
+    total_num_kv_heads: int = 2,
+) -> VllmConfig:
+    """Config that plans a HiSparse model over `pipeline_parallel_size` stages.
+
+    HiSparse is attached after the config is built, keeping the engine-side
+    HiSparse checks of `VllmConfig.__post_init__` out of what a planning test
+    exercises. The model keeps the default text model with `total_num_kv_heads`
+    KV heads, which the layer configs of `qsa_hisparse_layer_configs` must match.
+    """
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            max_model_len=max_model_len,
+            hf_overrides={"num_key_value_heads": total_num_kv_heads},
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tensor_parallel_size,
+            pipeline_parallel_size=pipeline_parallel_size,
+            distributed_executor_backend="mp",
+        ),
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLNHC"
+    vllm_config.attention_config.hisparse_config = HiSparseConfig()
+    vllm_config.model_config.hf_config.index_topk = index_topk
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": host_pool_gib},
+    )
+    return vllm_config

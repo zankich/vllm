@@ -14,6 +14,7 @@ from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
     get_kv_cache_configs,
+    hisparse_pp_vllm_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_layer,
@@ -22,8 +23,10 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     new_mla_spec,
     new_sliding_window_layer,
+    qsa_hisparse_layer_configs,
     sliding_window_layer,
     uniform_spec,
+    with_hisparse_derived_layers,
 )
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import (
@@ -292,6 +295,176 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
         for group in hot_groups
     )
+
+
+def qsa_hisparse_stage(
+    source_layers: list[int],
+    indexer_layers: list[int],
+    mamba_layers: list[int] | None = None,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of the QSA shape these tests share, on its two TP
+    ranks: 16-token blocks, one of the model's two KV heads per rank, head size 32,
+    bf16, and a 35-wide top-k buffer."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        indexer_layers,
+        mamba_layers or [],
+        None,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=35,
+    )
+
+
+def test_hisparse_pp_stages_share_one_host_block_count(monkeypatch):
+    """Every stage sizes the host pool against the whole model's sparse layers,
+    so the stages agree on one host block count and the scheduler can hold it.
+    The per-rank stride stays each stage's own page."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    # Two TP ranks per stage, over two stages holding 2 and 3 source layers.
+    layer_configs = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for layers in qsa_hisparse_stage([0, 1], [0, 1])
+        + qsa_hisparse_stage([2, 3, 4], [2, 3, 4])
+    ]
+
+    configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
+
+    # Five source layers x 16 tokens x 2 unique heads x K/V x 32 dimensions x
+    # 2 bytes = 20480 B per host block, and 1 MiB holds 51 of them.
+    assert [c.hisparse_host_num_blocks for c in configs] == [51] * 4
+    assert [c.hisparse_host_block_stride for c in configs] == [4096, 4096, 6144, 6144]
+    # Two TP ranks pin a stage's blocks each, within the one engine-wide pool.
+    assert 2 * 51 * (4096 + 6144) <= 2**20
+    generate_scheduler_kv_cache_config(configs)
+
+
+def test_hisparse_stage_without_source_layers_raises(monkeypatch):
+    """A stage holding none of the sparse source layers cannot size the host
+    pool, and says which layers it holds instead of dividing by its zero bytes."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    layer_configs = [
+        *qsa_hisparse_stage([0, 1], [0, 1]),
+        *qsa_hisparse_stage([], [], [2, 3]),
+    ]
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+
+    with pytest.raises(ValueError, match="no HiSparse source layers"):
+        get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
+
+
+def mla_hisparse_layer_configs(indices: list[int]) -> dict[str, KVCacheLayerConfig]:
+    """A worker's MLA-shaped HiSparse layers: a replicated sparse source and its
+    indexer per layer index."""
+    return {
+        f"model.layers.{index}.self_attn": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            )
+        )
+        for index in indices
+    } | {
+        f"model.layers.{index}.self_attn.indexer": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        )
+        for index in indices
+    }
+
+
+@pytest.mark.parametrize(
+    "pipeline_parallel_size,shared_host_pool",
+    [(2, False), (1, True)],
+    ids=["pp2-private-pools", "pp1-shared-pool"],
+)
+def test_hisparse_pp_mla_pool_fits_budget(
+    monkeypatch, pipeline_parallel_size, shared_host_pool
+):
+    """Every TP rank pins its own replica of MLA KV, so all four ranks of TP2 x
+    PP2 stay within the one host pool. With the shared pool the rounded stride,
+    not the page, bounds the pin; that page is deliberately not 4096-aligned."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    tensor_parallel_size = 2
+    host_pool_gib = 1.0
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=host_pool_gib,
+        pipeline_parallel_size=pipeline_parallel_size,
+        tensor_parallel_size=tensor_parallel_size,
+        index_topk=128,
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    # Three sources on the one stage of the shared-pool case, so its host page
+    # is 3 x 18432 B and lands off the 4096 B alignment.
+    stages = [[0, 1], [2, 3]] if pipeline_parallel_size == 2 else [[0, 1, 2]]
+    layer_configs = [
+        dict(mla_hisparse_layer_configs(indices))
+        for indices in stages
+        for _ in range(tensor_parallel_size)
+    ]
+
+    configs = get_kv_cache_configs(
+        vllm_config, layer_configs, [2**30] * len(layer_configs)
+    )
+
+    assert len(configs) == pipeline_parallel_size * tensor_parallel_size
+    assert {c.hisparse_shared_host_pool for c in configs} == {shared_host_pool}
+    # Workers come in TP-rank order within a stage, and a shared pool is pinned
+    # once per stage rather than once per rank.
+    pinned = 0
+    for config in configs[::tensor_parallel_size]:
+        assert config.hisparse_host_num_blocks is not None
+        assert config.hisparse_host_block_stride is not None
+        pinned += (
+            config.hisparse_host_num_blocks
+            * config.hisparse_host_block_stride
+            * (1 if shared_host_pool else tensor_parallel_size)
+        )
+    assert pinned <= host_pool_gib * 2**30
+    if shared_host_pool:
+        (host_group,) = [
+            group for group in configs[0].kv_cache_groups if group.host_resident
+        ]
+        assert host_group.page_size_bytes % mmap.PAGESIZE
+        stride = configs[0].hisparse_host_block_stride
+        assert stride is not None and stride > host_group.page_size_bytes
 
 
 @pytest.mark.parametrize(
