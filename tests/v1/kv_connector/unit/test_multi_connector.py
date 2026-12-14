@@ -17,7 +17,15 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm import LLM, SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ModelConfig,
+    VllmConfig,
+)
+from vllm.config.attention import HiSparseConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -42,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -1513,6 +1522,81 @@ def test_multi_connector_role_follows_children(
     )
     assert config.is_kv_consumer is consumer
     assert config.is_kv_producer is producer
+
+
+MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
+
+# Every layout the sparse and the offloaded caches can be laid out in, so the
+# connectors' requirement and not a backend's supported set picks the layout.
+ALL_BLOCK_LAYOUTS = [["BLNHC", "BLHNC", "LBNHC", "LBHNC"]]
+
+
+def hisparse_offloading_config(file_tier_dir: str) -> KVTransferConfig:
+    """The deployment's connector: HiSparse over its host pool, and the
+    OffloadingConnector saving the CPU tier and a file tier below it, both
+    `kv_both`, under a `kv_both` MultiConnector that recomputes a failed load."""
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"host_pool_gib": 40},
+                },
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "spec_name": "TieringOffloadingSpec",
+                        "cpu_bytes_to_use": 4 << 30,
+                        "secondary_tiers": [{"type": "fs", "root_dir": file_tier_dir}],
+                    },
+                },
+            ]
+        },
+    )
+
+
+def hisparse_vllm_config(*, mla: bool, file_tier_dir: str) -> VllmConfig:
+    """A CPU config carrying the deployment's connector. HiSparse is attached
+    after the config is built, keeping the engine's sparse-model checks out of a
+    test about what the two children agree on. Without `mla` the model is the
+    default GQA text model, whose sparse cache is not MLA."""
+    model_config = (
+        ModelConfig(model=MLA_MODEL, max_model_len=256)
+        if mla
+        else ModelConfig(max_model_len=256, hf_overrides={"num_key_value_heads": 2})
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(block_size=16),
+        attention_config=AttentionConfig(),
+        device_config=DeviceConfig("cpu"),
+    )
+    vllm_config.attention_config.hisparse_config = HiSparseConfig()
+    vllm_config.kv_transfer_config = hisparse_offloading_config(file_tier_dir)
+    return vllm_config
+
+
+def test_multiconnector_layout_matches_hisparse_for_gqa_sparse_models(tmp_path):
+    """The deployment's MultiConnector has to resolve one layout for both of its
+    children. HiSparse takes the block-outer BLNHC for a GQA sparse model, and
+    the offloading child has to accept it rather than the BLHNC it asks for on
+    its own. An MLA sparse model keeps BLHNC, which both already asked for."""
+    gqa = hisparse_vllm_config(mla=False, file_tier_dir=str(tmp_path))
+    assert not gqa.model_config.use_mla
+    assert MultiConnector.get_required_kvcache_layout(gqa) == "BLNHC"
+    assert resolve_kv_cache_layout(gqa, ALL_BLOCK_LAYOUTS).name == "BLNHC"
+    assert gqa.cache_config.kv_cache_layout == "BLNHC"
+
+    mla = hisparse_vllm_config(mla=True, file_tier_dir=str(tmp_path))
+    assert mla.model_config.use_mla
+    assert MultiConnector.get_required_kvcache_layout(mla) == "BLHNC"
+    assert resolve_kv_cache_layout(mla, ALL_BLOCK_LAYOUTS).name == "BLHNC"
+    assert mla.cache_config.kv_cache_layout == "BLHNC"
 
 
 @pytest.mark.skipif(

@@ -21,10 +21,12 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -105,6 +107,7 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
+    device: str = DEVICE_TYPE,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -129,7 +132,7 @@ def _make_worker(
     worker.worker = MagicMock()
 
     page_size = 128
-    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
+    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=device)
     worker._kv_caches = CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
         group_data_refs=[
@@ -916,3 +919,69 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def test_register_hisparse_blnhc_group_addresses_whole_blocks():
+    """A GQA sparse model runs HiSparse on the BLNHC layout, and the HMA slab
+    rounds a device block's stride up to whole hot-cache rows, so an indexer
+    layer's page is smaller than its block stride. Under HiSparse every layer
+    keeps its own transfer region, and each region's rows must step by that
+    stride: stepping by the page would read into the previous block's rounding
+    gap. Built on CPU so the addressing rule is checked wherever the suite runs.
+    """
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    page = spec.page_size_bytes
+    block_stride = page + 64
+    layer_names = ["indexer.0", "indexer.1"]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layer_names) * NUM_BLOCKS * block_stride,
+                layers=layer_names,
+                layer_stride=NUM_BLOCKS * block_stride,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                layer_names, spec, role=KVCacheGroupRole.HISPARSE_INDEXER
+            )
+        ],
+        kv_cache_layout=KVCacheLayout.BLNHC.name,
+        hisparse_host_num_blocks=4,
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.BLNHC,
+        [16] * len(kv_cache_config.kv_cache_groups),
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config, device="cpu")
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    # One region per layer, both of them the indexer group's.
+    assert len(canonical.tensors) == 2
+    assert [len(refs) for refs in canonical.group_data_refs] == [2]
+    for canonical_tensor in canonical.tensors:
+        assert canonical_tensor.page_size_bytes == page
+        assert canonical_tensor.tensor.stride(0) == block_stride
+
+    # Row b of a layer's region is block b of that layer and nothing else.
+    written = dict(zip(layer_names, (3, 2)))
+    for tensor_idx, layer_name in enumerate(layer_names):
+        canonical.tensors[tensor_idx].tensor[written[layer_name]] = 1
+    for layer_name, block in written.items():
+        rows = kv_caches[layer_name]
+        touched = [bool((rows[b] != 0).any()) for b in range(NUM_BLOCKS)]
+        assert touched == [b == block for b in range(NUM_BLOCKS)]
