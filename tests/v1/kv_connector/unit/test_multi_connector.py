@@ -11,7 +11,14 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.core.utils import (
+    get_kv_cache_configs,
+    hisparse_pp_vllm_config,
+    qsa_hisparse_layer_configs,
+    with_hisparse_derived_layers,
+)
 from tests.v1.kv_connector.unit.utils import (
+    create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
     set_mtp_config,
@@ -50,10 +57,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core_client import InprocClient
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 
@@ -1597,6 +1609,72 @@ def test_multiconnector_layout_matches_hisparse_for_gqa_sparse_models(tmp_path):
     assert MultiConnector.get_required_kvcache_layout(mla) == "BLHNC"
     assert resolve_kv_cache_layout(mla, ALL_BLOCK_LAYOUTS).name == "BLHNC"
     assert mla.cache_config.kv_cache_layout == "BLHNC"
+
+
+def hisparse_stage_layers(
+    source_layers: list[int],
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of a QSA model, on its two TP ranks: a source layer and
+    its indexer per index, on 16-token blocks, one of the model's two KV heads per
+    rank, head size 32, bf16, and a 35-wide top-k buffer."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        source_layers,
+        [],
+        None,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=35,
+    )
+
+
+def test_production_multiconnector_keeps_pp_deferrals(tmp_path, monkeypatch):
+    """Under pipeline parallelism a step can still be writing a freed request's
+    blocks while a consumer connector loads into them, so the Scheduler defers
+    those frees, and for a HiSparse engine also the loads that wait on them: a
+    released host page keeps being read until the pool reuses it. Both deferrals
+    have to survive the deployment's MultiConnector wrapping.
+    """
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    # The host pool is sized small so the scheduler's host block pool stays a
+    # test size; the deployment's 40 GiB only changes how many blocks fit.
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    vllm_config.kv_transfer_config = hisparse_offloading_config(str(tmp_path))
+    layer_configs = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for layers in hisparse_stage_layers([0, 1]) + hisparse_stage_layers([2, 3, 4])
+    ]
+    kv_cache_config = generate_scheduler_kv_cache_config(
+        get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
+    )
+    # HiSparseConnector is built only for a config that carries the host pool.
+    assert kv_cache_config.hisparse_host_num_blocks is not None
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=scheduler_block_size,
+    )
+
+    assert isinstance(scheduler.connector, MultiConnector)
+    assert scheduler.defer_block_free
+    assert scheduler.defer_async_loads
 
 
 @pytest.mark.skipif(

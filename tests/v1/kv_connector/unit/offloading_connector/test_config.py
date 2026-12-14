@@ -8,6 +8,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.core.utils import (
+    get_kv_cache_configs,
+    hisparse_pp_vllm_config,
+    qsa_hisparse_layer_configs,
+    with_hisparse_derived_layers,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -21,7 +27,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
 from vllm.platforms import current_platform
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.core.kv_cache_planning import (
+    get_pipeline_stages,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -658,6 +667,67 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
     assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
+
+
+def qsa_hisparse_stage(source_layers: list[int]) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of the QSA shape, on its two TP ranks: 16-token blocks,
+    one of the model's two KV heads per rank, head size 32, bf16, and a 35-wide
+    top-k buffer. The stage holds a source layer and its indexer per index."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        source_layers,
+        [],
+        None,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=35,
+    )
+
+
+def test_hisparse_offload_chunks_sized_by_largest_stage(monkeypatch):
+    """Under HiSparse a CPU chunk row holds the offloaded groups' pages for the
+    layers of one pipeline stage, and the stages hold different counts of the
+    whole model's layers. The scheduler and every worker have to agree on one row
+    width, the largest stage's: here two source layers land on one stage and
+    three on the other, so a row is three indexers wide everywhere. The scheduler
+    reads the plan of stage 0, which alone would size rows for two.
+    """
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    layer_configs = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for layers in qsa_hisparse_stage([0, 1]) + qsa_hisparse_stage([2, 3, 4])
+    ]
+    configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
+    scheduler_kv_cache_config = generate_scheduler_kv_cache_config(configs)
+    # The engine core resolves the stage geometry once, for every config.
+    pipeline_stages = get_pipeline_stages(vllm_config, configs)
+    for kv_cache_config in (*configs, scheduler_kv_cache_config):
+        kv_cache_config.pipeline_stages = pipeline_stages
+
+    scheduler_side = build_offloading_config(vllm_config, scheduler_kv_cache_config)
+    stage_1_side = build_offloading_config(vllm_config, configs[2])
+
+    # The indexer group is the only one offloaded, and an indexer page is 4
+    # states x 16 dimensions x 2 bytes = 128 B, so the stage holding three of the
+    # model's five source layers takes 384 B per block.
+    assert [group.group_id for group in scheduler_side.groups] == [1]
+    assert scheduler_side.worker_kv_bytes_per_block == 3 * 128
+    assert stage_1_side.worker_kv_bytes_per_block == (
+        scheduler_side.worker_kv_bytes_per_block
+    )
 
 
 def test_zero_blocks_skips_tensor_layout_validation():
