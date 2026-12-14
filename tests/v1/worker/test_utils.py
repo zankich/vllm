@@ -10,6 +10,8 @@ from unittest.mock import MagicMock, call
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
@@ -72,6 +74,101 @@ def test_hisparse_resident_gather_preserves_stride_and_payload(packed_bytes):
     )
 
     torch.testing.assert_close(destination, expected, rtol=0, atol=0)
+
+
+def _hisparse_gather_reference(source, destination, row_ids):
+    """The gather this test pins: index the rows, reinterpret, then copy."""
+    rows = row_ids.to(torch.long).clamp_min(0)
+    block_size = source.shape[1]
+    payload = source[rows // block_size, rows % block_size]
+    if payload.dtype != destination.dtype:
+        payload = payload.contiguous().view(destination.dtype)
+    return payload
+
+
+class _AllocatedBytes(TorchDispatchMode):
+    """Bytes the ops under the mode allocated for themselves."""
+
+    def __init__(self):
+        self.bytes = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor) and out.numel():
+            known = {
+                tensor.data_ptr()
+                for tensor in tree_leaves((args, kwargs))
+                if isinstance(tensor, torch.Tensor) and tensor.numel()
+            }
+            if out.data_ptr() not in known:
+                self.bytes += out.nbytes
+        return out
+
+
+@pytest.mark.parametrize("gap", [0, 8])
+@pytest.mark.parametrize("offset", [0, 4])
+def test_hisparse_resident_gather_matches_indexed_rows(gap, offset):
+    """Gathered rows equal the indexed rows, for packed and gapped blocks."""
+    torch.manual_seed(0)
+    num_blocks, block_size, row_width = 4, 3, 8
+    block_stride = block_size * row_width + gap
+    backing = torch.randn(offset + num_blocks * block_stride)
+    source = backing.as_strided(
+        (num_blocks, block_size, row_width),
+        (block_stride, row_width, 1),
+        storage_offset=offset,
+    )
+    row_ids = torch.tensor([0, 7, 7, 2, -1, num_blocks * block_size - 1])
+    destination = torch.empty(row_ids.numel(), row_width)
+
+    HiSparseBackend().gather_resident_rows(source, destination, row_ids)
+
+    expected = _hisparse_gather_reference(source, destination, row_ids)
+    torch.testing.assert_close(destination, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("gap", [0, 8])
+def test_hisparse_resident_gather_reinterprets_row_bytes(gap):
+    """A different destination dtype reinterprets the row bytes, not the values."""
+    num_blocks, block_size, row_width = 4, 2, 8
+    block_stride = block_size * row_width + gap
+    backing = torch.randint(0, 256, (num_blocks * block_stride,), dtype=torch.uint8)
+    source = backing.as_strided(
+        (num_blocks, block_size, row_width), (block_stride, row_width, 1)
+    )
+    row_ids = torch.tensor([0, 3, 3, -1])
+    destination = torch.empty(row_ids.numel(), row_width // 2, dtype=torch.bfloat16)
+
+    HiSparseBackend().gather_resident_rows(source, destination, row_ids)
+
+    expected = _hisparse_gather_reference(source, destination, row_ids)
+    # The bytes are reinterpreted, so compare them rather than the values.
+    assert torch.equal(destination.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_hisparse_resident_gather_writes_destination_in_place():
+    """The gather fills the staging buffer it was given, without replacing it."""
+    source = torch.randn(3, 2, 4)
+    destination = torch.empty(2, 4)
+    data_ptr = destination.data_ptr()
+
+    HiSparseBackend().gather_resident_rows(source, destination, torch.tensor([1, 0]))
+
+    assert destination.data_ptr() == data_ptr
+    torch.testing.assert_close(destination, source.view(-1, 4)[[1, 0]], rtol=0, atol=0)
+
+
+def test_hisparse_resident_gather_does_not_materialize_the_payload():
+    """The rows land in the staging buffer, without a payload-sized copy."""
+    num_rows, row_width = 64, 512
+    source = torch.randn(64, 16, row_width)
+    destination = torch.empty(num_rows, row_width)
+    row_ids = torch.randint(0, 64 * 16, (num_rows,))
+
+    with _AllocatedBytes() as probe:
+        HiSparseBackend().gather_resident_rows(source, destination, row_ids)
+
+    assert probe.bytes < num_rows * row_width * source.element_size()
 
 
 @pytest.mark.parametrize(

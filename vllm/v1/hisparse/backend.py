@@ -61,13 +61,32 @@ class HiSparseBackend:
     def gather_resident_rows(
         self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
     ) -> None:
-        """Copy resident rows into staging without changing their payload format."""
+        """Copy resident rows into staging without changing their payload format.
+
+        `source` holds `(num_blocks, block_size, row_width)` rows of contiguous
+        elements with a constant block stride. Its blocks tile one contiguous
+        region, so row `block * block_size + slot` is a flat row of that
+        region and can be selected straight into `destination`.
+        """
         rows = row_ids.to(torch.long).clamp_min(0)
-        block_size = source.shape[1]
-        payload = source[rows // block_size, rows % block_size]
-        if payload.dtype != destination.dtype:
-            payload = payload.contiguous().view(destination.dtype)
-        destination.copy_(payload)
+        block_size, row_width = source.shape[1], source.shape[2]
+        block_stride = source.stride(0)
+        if source.stride(2) != 1 or block_stride % row_width:
+            raise ValueError("HiSparse resident rows must be contiguous and aligned.")
+        flat_per_block = block_stride // row_width
+        # The gap behind the last block holds no row.
+        num_flat_rows = (source.shape[0] - 1) * flat_per_block + block_size
+        flat = source.as_strided((num_flat_rows, row_width), (row_width, 1))
+        if flat.dtype != destination.dtype:
+            # Reinterpret the row bytes, not the values.
+            flat = flat.view(torch.uint8)
+            destination = destination.view(torch.uint8)
+        if destination.shape != (rows.numel(), flat.shape[1]):
+            raise ValueError(
+                "HiSparse resident gather destination has the wrong shape."
+            )
+        flat_index = (rows // block_size) * flat_per_block + rows % block_size
+        torch.index_select(flat, 0, flat_index, out=destination)
 
     def is_current_stream_capturing(self) -> bool:
         raise NotImplementedError
