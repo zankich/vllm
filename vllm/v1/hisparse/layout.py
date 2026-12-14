@@ -347,8 +347,8 @@ def _hisparse_logical_block_bytes(
         spec for spec in specs.values() if not isinstance(spec, MLAAttentionSpec)
     ]
     if gqa_specs:
-        # TP splits these bytes between its ranks rather than replicating them,
-        # so the model's head count already counts each rank once.
+        # Holds when TP splits the KV heads rather than replicating them, so that
+        # tensor_parallel_size <= total_num_kv_heads counts each rank once.
         total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         return sum(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
