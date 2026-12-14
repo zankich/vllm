@@ -64,14 +64,19 @@ class HiSparseBackend:
         """Copy resident rows into staging without changing their payload format.
 
         `source` holds `(num_blocks, block_size, row_width)` rows of contiguous
-        elements with a constant block stride. Its blocks tile one contiguous
-        region, so row `block * block_size + slot` is a flat row of that
-        region and can be selected straight into `destination`.
+        elements, slots packed one after another, with a constant block stride.
+        Its blocks tile one contiguous region, so row `block * block_size + slot`
+        is a flat row of that region and can be selected straight into
+        `destination`.
         """
         rows = row_ids.to(torch.long).clamp_min(0)
         block_size, row_width = source.shape[1], source.shape[2]
         block_stride = source.stride(0)
-        if source.stride(2) != 1 or block_stride % row_width:
+        if (
+            source.stride(2) != 1
+            or source.stride(1) != row_width
+            or block_stride % row_width
+        ):
             raise ValueError("HiSparse resident rows must be contiguous and aligned.")
         flat_per_block = block_stride // row_width
         # The gap behind the last block holds no row.

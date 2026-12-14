@@ -128,22 +128,47 @@ def test_hisparse_resident_gather_matches_indexed_rows(gap, offset):
 
 
 @pytest.mark.parametrize("gap", [0, 8])
-def test_hisparse_resident_gather_reinterprets_row_bytes(gap):
+@pytest.mark.parametrize(
+    ("src_dtype", "src_width", "dst_dtype", "dst_width"),
+    [
+        (torch.uint8, 8, torch.bfloat16, 4),
+        (torch.float16, 4, torch.bfloat16, 4),
+        (torch.float32, 2, torch.uint8, 8),
+    ],
+)
+def test_hisparse_resident_gather_reinterprets_row_bytes(
+    gap, src_dtype, src_width, dst_dtype, dst_width
+):
     """A different destination dtype reinterprets the row bytes, not the values."""
-    num_blocks, block_size, row_width = 4, 2, 8
-    block_stride = block_size * row_width + gap
-    backing = torch.randint(0, 256, (num_blocks * block_stride,), dtype=torch.uint8)
-    source = backing.as_strided(
-        (num_blocks, block_size, row_width), (block_stride, row_width, 1)
+    num_blocks, block_size = 4, 2
+    block_stride = block_size * src_width + gap
+    itemsize = torch.empty(0, dtype=src_dtype).element_size()
+    backing = torch.randint(
+        0, 256, (num_blocks * block_stride * itemsize,), dtype=torch.uint8
+    )
+    source = backing.view(src_dtype).as_strided(
+        (num_blocks, block_size, src_width), (block_stride, src_width, 1)
     )
     row_ids = torch.tensor([0, 3, 3, -1])
-    destination = torch.empty(row_ids.numel(), row_width // 2, dtype=torch.bfloat16)
+    destination = torch.empty(row_ids.numel(), dst_width, dtype=dst_dtype)
 
     HiSparseBackend().gather_resident_rows(source, destination, row_ids)
 
     expected = _hisparse_gather_reference(source, destination, row_ids)
     # The bytes are reinterpreted, so compare them rather than the values.
     assert torch.equal(destination.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_hisparse_resident_gather_rejects_padded_slots():
+    """A source whose slots are padded cannot be gathered, and is rejected."""
+    backing = torch.randn(32)
+    source = backing.as_strided((2, 2, 4), (16, 8, 1))
+    destination = torch.empty(2, 4)
+
+    with pytest.raises(ValueError, match="contiguous"):
+        HiSparseBackend().gather_resident_rows(
+            source, destination, torch.tensor([0, 1])
+        )
 
 
 def test_hisparse_resident_gather_writes_destination_in_place():
