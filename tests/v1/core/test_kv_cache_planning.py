@@ -43,6 +43,7 @@ from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     _estimate_max_model_len_from_groups,
     can_share_block_table,
+    get_global_kv_cache_groups,
     get_kv_cache_groups,
     get_pipeline_stages,
     kv_cache_groups_tp_replicas,
@@ -349,6 +350,113 @@ def test_hisparse_pp_stages_share_one_host_block_count(monkeypatch):
     assert [c.hisparse_host_block_stride for c in configs] == [4096, 4096, 6144, 6144]
     # Two TP ranks pin a stage's blocks each, within the one engine-wide pool.
     assert 2 * 51 * (4096 + 6144) <= 2**20
+    generate_scheduler_kv_cache_config(configs)
+
+
+def qfn_hisparse_stage(
+    source_layers: list[int],
+    mamba_layers: list[int],
+    mtp_layer: int | None,
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of the production-like QSA shape, on its two TP ranks:
+    16-token blocks, one of the model's two KV heads per rank, head size 32, bf16,
+    a 64-wide top-k buffer, 16-dimension indexers holding four tokens per state,
+    and a 128-wide linear-attention state. Every value here sets a page size. The
+    state makes the Mamba group's page 18432 B, the hot group page limit, which
+    nine of the 2048 B hot pages fit: the shape's 13 sources need two hot groups."""
+    return qsa_hisparse_layer_configs(
+        source_layers,
+        source_layers,
+        mamba_layers,
+        mtp_layer,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=64,
+        indexer_head_size=16,
+        indexer_tokens_per_state=4,
+        mamba_state_size=128,
+    )
+
+
+def test_hisparse_qfn_shape_groups_span_both_stages(monkeypatch):
+    """A QSA model of 48 layers with indexers and linear attention, split 0-25 and
+    26-47 plus the draft layer, keeps a layer of every HiSparse device group on
+    both stages. Filling the hot and resident groups in layer order lands one
+    group wholly on a stage, leaving the other stage with a group it holds no
+    layers of."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    host_pool_gib = 1 / 1024
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=host_pool_gib,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+        total_num_kv_heads=2,
+    )
+    # Sources and their indexers on every 4th layer, linear attention on the rest.
+    sources = [index for index in range(48) if index % 4 == 3]
+    mamba = [index for index in range(48) if index % 4 != 3]
+    stage_layers = [
+        (sources[:6], mamba[:20], None),  # layers 0-25
+        (sources[6:], mamba[20:], 48),  # layers 26-47 and the draft source
+    ]
+    workers = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for source_layers, mamba_layers, mtp_layer in stage_layers
+        for layers in qfn_hisparse_stage(source_layers, mamba_layers, mtp_layer)
+    ]
+
+    configs = get_kv_cache_configs(vllm_config, workers, [2**30] * 4)
+
+    def group_count(manager_cls: type) -> int:
+        return sum(
+            issubclass(group.manager_cls, manager_cls)
+            for group in configs[0].kv_cache_groups
+        )
+
+    # 13 sources of 2048 B against the 18432 B hot group page limit: two groups,
+    # so a packing that collapsed them to one would be visible here.
+    assert group_count(HiSparseHotManager) == 2
+    assert group_count(HiSparseResidentManager) == 2
+
+    # Every group of the whole model, hot, resident, indexer and Mamba, holds
+    # layers on each stage: no stage carries a group it has nothing of.
+    stage_names = [set(worker) for worker in workers[::2]]
+    for group in get_global_kv_cache_groups(vllm_config, workers):
+        if not group.host_resident:
+            for names in stage_names:
+                assert set(group.layer_names) & names
+
+    # Each stage sizes the shared pool by the largest group it holds: the 20
+    # Mamba states of the first stage against the indexer pages of the second.
+    pipeline_stages = get_pipeline_stages(vllm_config, configs)
+    assert [stage.bytes_per_block for stage in pipeline_stages] == [10240, 9216]
+    for stage, worker in zip(pipeline_stages, configs[::2]):
+        assert stage.bytes_per_block == max(
+            group.page_size_bytes
+            for group in worker.kv_cache_groups
+            if not group.host_resident
+        )
+
+    # One host block is the whole model's sparse KV, 13 x 16 tokens x 2 heads x
+    # K and V x 32 dimensions x 2 bytes = 53248 B, so the 1 MiB pool holds 19 of
+    # them: both stages agree on the count, and each pins its own layers' page.
+    assert [c.hisparse_host_num_blocks for c in configs] == [19] * 4
+    assert [c.hisparse_host_block_stride for c in configs] == [
+        12288,
+        12288,
+        14336,
+        14336,
+    ]
+    # Two TP ranks per stage pin those blocks, within the one engine-wide pool.
+    assert host_pool_gib * 2**30 >= 2 * 19 * (12288 + 14336)
     generate_scheduler_kv_cache_config(configs)
 
 

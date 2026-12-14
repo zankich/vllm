@@ -268,6 +268,7 @@ def _fill_hisparse_groups(
         if layer_spec.is_index_group_leader or not hot_units:
             hot_units.append([])
         hot_units[-1].append((layer_name, layer_spec))
+    unit_pages = [sum(spec.page_size_bytes for _, spec in unit) for unit in hot_units]
 
     resident_groups: list[KVCacheGroup] = []
     hot_groups: list[KVCacheGroup] = []
@@ -299,18 +300,29 @@ def _fill_hisparse_groups(
                 )
             )
 
-    current: list[tuple[str, AttentionSpec]] = []
-    current_page = 0
-    for unit in hot_units:
-        unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
-            append_hot_group(current)
-            current = []
-            current_page = 0
-        current.extend(unit)
-        current_page += unit_page
-    if current:
-        append_hot_group(current)
+    def group_pages(num_groups: int) -> list[int]:
+        pages = [0] * num_groups
+        for index, page in enumerate(unit_pages):
+            pages[index % num_groups] += page
+        return pages
+
+    # Units dealt to groups in layer order, over the fewest groups that keep
+    # every one within the pool's page. Dealing keeps the group count a property
+    # of the whole model, so a pipeline stage boundary never falls between two
+    # groups and every stage holds layers of every group.
+    num_groups = 1
+    while (
+        num_groups < len(unit_pages)
+        and max(group_pages(num_groups)) > hot_group_page_limit
+    ):
+        num_groups += 1
+    units_by_group: list[list[tuple[str, AttentionSpec]]] = [
+        [] for _ in range(num_groups)
+    ]
+    for index, unit in enumerate(hot_units):
+        units_by_group[index % num_groups].extend(unit)
+    for units in units_by_group:
+        append_hot_group(units)
 
     source_group = KVCacheGroup.from_layers(
         {
