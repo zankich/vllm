@@ -334,6 +334,45 @@ def test_hisparse_worker_snapshots_counters_on_a_time_cadence(monkeypatch):
     assert worker._metrics_event.record.call_count == 2
 
 
+def test_hisparse_worker_reports_pending_snapshot_once_when_it_completes(
+    monkeypatch,
+):
+    """A snapshot whose copy is still in flight blocks the next one and is
+    reported exactly once, when its event completes."""
+    worker = _make_hisparse_worker()
+    worker._metrics_event.query.side_effect = [False, True, True]
+    group = SimpleNamespace(
+        swap_stats=torch.tensor([12, 4], dtype=torch.uint64),
+        swap_stats_host=torch.empty(2, dtype=torch.uint64),
+        stats_row_bytes=16,
+        copy_stream=MagicMock(),
+    )
+    worker.leader_runtimes = [SimpleNamespace(index_group=group)]  # type: ignore[list-item]  # runtime stand-in
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock)
+
+    assert worker.get_kv_connector_stats() is None
+    now[0] += hisparse_worker_module._METRICS_INTERVAL_S
+    group.swap_stats.copy_(torch.tensor([3, 1], dtype=torch.uint64))
+    assert worker.get_kv_connector_stats() is None
+    assert worker._metrics_event.record.call_count == 1
+    assert group.swap_stats.tolist() == [3, 1]
+
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["cache_hits"] == [12]
+    assert stats.data["cache_misses"] == [4]
+    assert stats.data["host_to_device_bytes"] == [64]
+    assert worker._metrics_event.record.call_count == 2
+
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["cache_hits"] == [3]
+    assert stats.data["cache_misses"] == [1]
+
+
 def test_hisparse_row_mirrors_follow_runner_request_order():
     first = SparseKVRowMirror((1,), 10, 1)
     second = SparseKVRowMirror((2,), 20, 1)
