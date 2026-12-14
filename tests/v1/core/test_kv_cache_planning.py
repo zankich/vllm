@@ -493,6 +493,30 @@ def test_hisparse_hot_groups_hold_units_in_fewest_groups(
     ]
 
 
+def test_hisparse_pp_stages_with_different_gpu_block_sizes_raise(monkeypatch):
+    """Grouping the whole model's layers rejects pipeline stages that resolved
+    different HiSparse GPU block sizes."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    layer_configs = [
+        *qsa_hisparse_stage([0, 1], [0, 1], block_size=16),
+        *qsa_hisparse_stage([2, 3], [2, 3], block_size=32),
+    ]
+
+    with pytest.raises(ValueError, match="one resolved GPU block size"):
+        get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
+
+
 def test_hisparse_stage_without_source_layers_raises(monkeypatch):
     """A stage holding none of the sparse source layers cannot size the host
     pool, and says which layers it holds instead of dividing by its zero bytes."""
