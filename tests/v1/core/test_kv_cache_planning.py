@@ -495,35 +495,38 @@ def mla_hisparse_layer_configs(indices: list[int]) -> dict[str, KVCacheLayerConf
 
 @pytest.mark.parametrize(
     "pipeline_parallel_size,shared_host_pool",
-    [(2, False), (1, True)],
-    ids=["pp2-private-pools", "pp1-shared-pool"],
+    [(2, False), (1, False), (1, True)],
+    ids=["pp2-private-pools", "pp1-private-pool", "pp1-shared-pool"],
 )
 def test_hisparse_pp_mla_pool_fits_budget(
     monkeypatch, pipeline_parallel_size, shared_host_pool
 ):
-    """Every TP rank pins its own replica of MLA KV, so all four ranks of TP2 x
-    PP2 stay within the one host pool. With the shared pool the rounded stride,
-    not the page, bounds the pin; that page is deliberately not 4096-aligned."""
+    """`host_pool_gib` is one replica's logical MLA cache: a private host block
+    is one copy of the whole model's pages, however many TP ranks pin it, and
+    every stage holds the same block count. With the shared pool the rounded
+    stride is the block; that page is deliberately not 4096-aligned."""
     monkeypatch.setattr(
         current_platform,
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
     tensor_parallel_size = 2
-    host_pool_gib = 1.0
+    host_pool_bytes = 2**30
     vllm_config = hisparse_pp_vllm_config(
         max_model_len=128,
-        host_pool_gib=host_pool_gib,
+        host_pool_gib=host_pool_bytes / 2**30,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
         index_topk=128,
     )
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
-    # Three sources on the one stage of the shared-pool case, so its host page
+    if not shared_host_pool:
+        vllm_config.parallel_config.distributed_executor_backend = "ray"
+    # Three sources on the one stage of the PP1 cases, so the shared host page
     # is 3 x 18432 B and lands off the 4096 B alignment.
     stages = [[0, 1], [2, 3]] if pipeline_parallel_size == 2 else [[0, 1, 2]]
     layer_configs = [
-        dict(mla_hisparse_layer_configs(indices))
+        mla_hisparse_layer_configs(indices)
         for indices in stages
         for _ in range(tensor_parallel_size)
     ]
@@ -534,18 +537,7 @@ def test_hisparse_pp_mla_pool_fits_budget(
 
     assert len(configs) == pipeline_parallel_size * tensor_parallel_size
     assert {c.hisparse_shared_host_pool for c in configs} == {shared_host_pool}
-    # Workers come in TP-rank order within a stage, and a shared pool is pinned
-    # once per stage rather than once per rank.
-    pinned = 0
-    for config in configs[::tensor_parallel_size]:
-        assert config.hisparse_host_num_blocks is not None
-        assert config.hisparse_host_block_stride is not None
-        pinned += (
-            config.hisparse_host_num_blocks
-            * config.hisparse_host_block_stride
-            * (1 if shared_host_pool else tensor_parallel_size)
-        )
-    assert pinned <= host_pool_gib * 2**30
+    (host_num_blocks,) = {c.hisparse_host_num_blocks for c in configs}
     if shared_host_pool:
         (host_group,) = [
             group for group in configs[0].kv_cache_groups if group.host_resident
@@ -553,6 +545,11 @@ def test_hisparse_pp_mla_pool_fits_budget(
         assert host_group.page_size_bytes % mmap.PAGESIZE
         stride = configs[0].hisparse_host_block_stride
         assert stride is not None and stride > host_group.page_size_bytes
+        assert host_num_blocks == host_pool_bytes // stride
+    else:
+        # 16 tokens x 576 dimensions x 2 bytes per source, over all its sources.
+        model_page = 18432 * sum(len(indices) for indices in stages)
+        assert host_num_blocks == host_pool_bytes // model_page
 
 
 @pytest.mark.parametrize(

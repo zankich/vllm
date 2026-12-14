@@ -352,8 +352,8 @@ def _hisparse_logical_block_bytes(
     host_block_stride: int,
     shared_host_pool: bool,
 ) -> int:
-    """What one host block costs the engine: the whole group's layers, on every
-    rank that pins them. Stages of one pipeline divide this one figure."""
+    """What one host block costs a replica: the whole group's layers, once.
+    Stages of one pipeline divide this one figure."""
     specs = source_group.global_kv_cache_specs
     gqa_specs = [
         spec for spec in specs.values() if not isinstance(spec, MLAAttentionSpec)
@@ -368,10 +368,7 @@ def _hisparse_logical_block_bytes(
         )
     if shared_host_pool:
         return host_block_stride
-    # Replicated MLA KV, pinned by every TP rank into its own private pool.
-    return vllm_config.parallel_config.tensor_parallel_size * sum(
-        spec.page_size_bytes for spec in specs.values()
-    )
+    return sum(spec.page_size_bytes for spec in specs.values())
 
 
 def create_hisparse_layout(
