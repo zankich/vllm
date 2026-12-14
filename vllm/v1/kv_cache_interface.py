@@ -700,9 +700,11 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
-    # The whole group's distinct specs, set on a group projected onto a
-    # pipeline stage.
-    unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+    # The whole group's layer specs, set on a group projected onto a pipeline
+    # stage.
+    unprojected_kv_cache_specs: dict[str, KVCacheSpec] = field(
+        default_factory=dict, compare=False
+    )
 
     @classmethod
     def from_layers(
@@ -731,13 +733,17 @@ class KVCacheGroup:
         return list(self.kv_cache_specs)
 
     @property
+    def global_kv_cache_specs(self) -> dict[str, KVCacheSpec]:
+        """The cache layout of each layer of the whole group, the same on every
+        pipeline stage."""
+        return self.unprojected_kv_cache_specs or self.kv_cache_specs
+
+    @property
     def distinct_specs(self) -> tuple[KVCacheSpec, ...]:
         """The distinct specs of the whole group's layers, for what kinds of
         cache it holds. The same on every pipeline stage, unlike
         `kv_cache_specs`."""
-        return self.unprojected_specs or tuple(
-            dict.fromkeys(self.kv_cache_specs.values())
-        )
+        return tuple(dict.fromkeys(self.global_kv_cache_specs.values()))
 
     @property
     def page_size_bytes(self) -> int:

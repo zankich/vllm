@@ -1103,7 +1103,7 @@ def _whole_row_draft_worker(
                 {name: spec} if name in layers else {},
                 FullAttentionManager.config(),
                 _ROW_BLOCK,
-                unprojected_specs=(spec,),
+                unprojected_kv_cache_specs={name: spec},
             )
             for name, spec in (("target", target), ("draft", draft))
         ],
@@ -2992,23 +2992,26 @@ def _make_pp_attn_worker(
     spec = AttentionSpec(**kwargs)
     full = FullAttentionManager.config()
 
-    def make_group(names, manager_config):
-        # As projected onto a PP stage: it keeps the whole group's specs, so a
-        # stage holding none of the group's layers still knows its cache kind.
+    def make_group(names, global_names, manager_config):
+        # As projected onto a PP stage: it keeps the whole group's per-layer
+        # specs, so a stage holding none of the group's layers still knows its
+        # cache kind.
         return KVCacheGroup(
             dict.fromkeys(names, spec),
             manager_config,
             block_size,
-            unprojected_specs=(spec,),
+            unprojected_kv_cache_specs=dict.fromkeys(global_names, spec),
         )
 
     if hma:
         groups = [
-            make_group(target, full),
-            make_group(draft, SlidingWindowManager.config(sliding_window=8)),
+            make_group(target, _PP_TARGET_LAYERS, full),
+            make_group(
+                draft, [_PP_DRAFT_LAYER], SlidingWindowManager.config(sliding_window=8)
+            ),
         ]
     else:
-        groups = [make_group(target + draft, full)]
+        groups = [make_group(target + draft, _PP_TARGET_LAYERS + draft, full)]
     page = spec.page_size_bytes
     raw: torch.Tensor | None = None
     tensors: list[KVCacheTensor] = []

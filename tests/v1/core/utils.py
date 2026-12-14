@@ -457,10 +457,15 @@ def new_kv_cache_group(
     layer_names: list[str],
     layer: KVCacheLayerConfig | KVCacheSpec,
     manager_config: ManagerConfig | None = None,
+    global_layer_names: list[str] | None = None,
     **kwargs,
 ) -> KVCacheGroup:
     """Group spec from a layer config, or from a bare spec with the default
-    manager for its type (full attention, or Mamba for `MambaSpec`)."""
+    manager for its type (full attention, or Mamba for `MambaSpec`).
+
+    `global_layer_names` names the layers of the whole group, for a group
+    projected onto a stage holding none of them.
+    """
     if isinstance(layer, KVCacheSpec):
         manager_cls = (
             MambaManager if isinstance(layer, MambaSpec) else FullAttentionManager
@@ -470,7 +475,10 @@ def new_kv_cache_group(
         assert manager_config is None
     if not layer_names:
         # A pipeline stage holding none of the group's layers.
-        kwargs.setdefault("unprojected_specs", (layer.spec,))
+        kwargs.setdefault(
+            "unprojected_kv_cache_specs",
+            dict.fromkeys(global_layer_names or ["absent"], layer.spec),
+        )
     return KVCacheGroup(
         dict.fromkeys(layer_names, layer.spec),
         layer.manager_config,

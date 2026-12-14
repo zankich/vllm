@@ -849,6 +849,20 @@ def test_group_on_pp_stage_keeps_the_whole_groups_specs(stage_layers):
     assert prefix_lookup_groups(projected) == prefix_lookup_groups(global_groups)
 
 
+def test_projected_group_keeps_every_layers_spec():
+    """A stage holding some of a group's layers still describes every layer of
+    the whole group, so a per-layer byte count spans the model."""
+    spec = new_kv_cache_spec()
+    group = new_kv_cache_group(["a", "b", "c"], spec)
+    (projected,) = kv_cache_planning._project_kv_cache_groups_to_worker(
+        [group], {"a": full_layer(spec)}
+    )
+
+    assert projected.layer_names == ["a"]
+    assert list(projected.global_kv_cache_specs) == ["a", "b", "c"]
+    assert projected.distinct_specs == group.distinct_specs
+
+
 def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
     """A PP stage that owns none of a group's layers keeps the group, but must
     not allocate cache for the other stage's layers."""
