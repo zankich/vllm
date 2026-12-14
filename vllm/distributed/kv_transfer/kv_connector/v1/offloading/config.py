@@ -180,10 +180,8 @@ def build_offloading_config(
             default=worker_kv_bytes_per_block,
         )
     elif kv_cache_config.num_blocks > 0:
-        # A group's pages are its whole model's layers, so a stage's row is the
-        # pages of the layers it holds. The scheduler and every worker size CPU
-        # chunks by the stage with the widest row, so their chunk counts and row
-        # layouts match.
+        # Size the row by the widest stage's share of the offloaded groups'
+        # layers, so the scheduler and every worker agree.
         worker_kv_bytes_per_block = max(
             (
                 sum(
