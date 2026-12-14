@@ -836,7 +836,7 @@ class KVCacheStage:
     bytes_per_block: int
     """Bytes one block takes in the device KV cache of each worker of the
     stage: the size the engine core plans that worker's `num_blocks` with."""
-    layer_names: frozenset[str] = frozenset()
+    layer_names: frozenset[str]
     """The model layers this stage's workers hold, so a set of layers named for
     the whole model can be narrowed to what this stage caches."""
 
