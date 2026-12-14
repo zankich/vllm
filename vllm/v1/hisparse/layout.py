@@ -300,29 +300,24 @@ def _fill_hisparse_groups(
                 )
             )
 
-    def group_pages(num_groups: int) -> list[int]:
+    def place_units(
+        num_groups: int,
+    ) -> tuple[list[int], list[list[tuple[str, AttentionSpec]]]]:
         pages = [0] * num_groups
-        for index, page in enumerate(unit_pages):
-            pages[index % num_groups] += page
-        return pages
+        layers: list[list[tuple[str, AttentionSpec]]] = [[] for _ in pages]
+        for page, unit in zip(unit_pages, hot_units):
+            index = pages.index(min(pages))
+            pages[index] += page
+            layers[index].extend(unit)
+        return pages, layers
 
-    # Units dealt to groups in layer order, over the fewest groups that keep
-    # every one within the pool's page. Dealing keeps the group count a property
-    # of the whole model, so a pipeline stage boundary never falls between two
-    # groups and every stage holds layers of every group.
+    # Place units over the fewest groups that each fit the limit.
+    page_limit = max(hot_group_page_limit, *unit_pages)
     num_groups = 1
-    while (
-        num_groups < len(unit_pages)
-        and max(group_pages(num_groups)) > hot_group_page_limit
-    ):
+    while max(place_units(num_groups)[0]) > page_limit:
         num_groups += 1
-    units_by_group: list[list[tuple[str, AttentionSpec]]] = [
-        [] for _ in range(num_groups)
-    ]
-    for index, unit in enumerate(hot_units):
-        units_by_group[index % num_groups].extend(unit)
-    for units in units_by_group:
-        append_hot_group(units)
+    for layers in place_units(num_groups)[1]:
+        append_hot_group(layers)
 
     source_group = KVCacheGroup.from_layers(
         {

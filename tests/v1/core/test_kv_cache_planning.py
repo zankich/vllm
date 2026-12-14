@@ -440,6 +440,59 @@ def test_hisparse_qfn_shape_groups_span_both_stages(monkeypatch):
     generate_scheduler_kv_cache_config(configs)
 
 
+@pytest.mark.parametrize(
+    "unit_layers,group_layers",
+    [
+        ([3, 2, 3, 2], [[0, 1, 2, 8, 9], [3, 4, 5, 6, 7]]),
+        ([2, 2, 6, 2, 2], [[0, 1, 10, 11], [2, 3, 12, 13], [4, 5, 6, 7, 8, 9]]),
+    ],
+    ids=["unequal-units", "oversize-unit"],
+)
+def test_hisparse_hot_groups_hold_units_in_fewest_groups(
+    monkeypatch, unit_layers, group_layers
+):
+    """Index-group units of 2048 B source pages, a leader and its followers,
+    fill the 10240 B linear-attention page. Each unit in layer order joins the
+    group holding the fewest bytes, over the fewest groups that fit the page, so
+    unequal units take no more groups than packing them in order. A unit larger
+    than the page sits alone. The layout stays unresolved, so the page is not
+    widened to the pool block a resolved layout would give the oversize unit."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=1,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    vllm_config.cache_config.kv_cache_layout = None
+    leaders = [sum(unit_layers[:unit]) for unit in range(len(unit_layers))]
+    num_sources = sum(unit_layers)
+    layer_configs, _ = qsa_hisparse_stage(
+        list(range(num_sources)), leaders, [num_sources], mamba_state_size=2560
+    )
+    for index in set(range(num_sources)) - set(leaders):
+        name = f"model.layers.{index}.self_attn"
+        spec = layer_configs[name].spec
+        assert isinstance(spec, AttentionSpec)
+        layer_configs[name] = replace(
+            layer_configs[name], spec=replace(spec, is_index_group_leader=False)
+        )
+
+    groups = get_hisparse_kv_cache_groups(vllm_config, layer_configs) or []
+
+    assert [
+        group.layer_names for group in groups if group.manager_cls is HiSparseHotManager
+    ] == [
+        [f"model.layers.{index}.self_attn.hisparse_hot" for index in layers]
+        for layers in group_layers
+    ]
+
+
 def test_hisparse_stage_without_source_layers_raises(monkeypatch):
     """A stage holding none of the sparse source layers cannot size the host
     pool, and says which layers it holds instead of dividing by its zero bytes."""
