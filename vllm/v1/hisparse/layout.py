@@ -376,7 +376,8 @@ def create_hisparse_layout(
     if not source_group.kv_cache_specs:
         stage_layers = sorted({name for group in groups for name in group.layer_names})
         raise ValueError(
-            f"Pipeline stage {stage_layers} has no HiSparse source layers."
+            f"Pipeline stage of {len(stage_layers)} layers, {stage_layers[0]} to "
+            f"{stage_layers[-1]}, has no HiSparse source layers."
         )
     gqa_source_specs = [
         spec
