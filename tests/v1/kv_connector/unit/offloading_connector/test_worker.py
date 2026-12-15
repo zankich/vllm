@@ -105,6 +105,7 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
+    device: str = DEVICE_TYPE,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -129,7 +130,7 @@ def _make_worker(
     worker.worker = MagicMock()
 
     page_size = 128
-    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
+    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=device)
     worker._kv_caches = CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
         group_data_refs=[
@@ -876,3 +877,44 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+def test_register_mamba_cache_block_stride_exceeds_page():
+    """Row b of the registered tensors is block b of a Mamba layer whose block
+    stride exceeds its page (e.g. the HiSparse HMA slab rounds its block stride
+    up to whole hot-cache rows), so offloading must address Mamba blocks by
+    stride(0), not by page size."""
+    spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((BLOCK_SIZE * NUM_KV_HEADS, HEAD_SIZE),),
+        dtypes=(DTYPE,),
+    )
+    page = spec.page_size_bytes
+    block_stride = page + 192
+    # the addressing under test is pure view math, so run it on the platform
+    # device and on CPU when the platform reports none
+    device = DEVICE_TYPE or "cpu"
+    backing = torch.zeros(NUM_BLOCKS * block_stride, dtype=torch.int8, device=device)
+    cache = backing.as_strided((NUM_BLOCKS, 1, 1, page), (block_stride, page, page, 1))
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=NUM_BLOCKS * block_stride,
+                layers=["mamba0"],
+                layer_stride=page,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["mamba0"], spec)],
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config, device=device)
+    worker.register_kv_caches({"mamba0": cache})
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    assert canonical.tensors
+    for canonical_tensor in canonical.tensors:
+        assert canonical_tensor.tensor.stride(0) == block_stride
+        canonical_tensor.tensor[3] = 1
+    assert (cache[3] != 0).all()
+    assert not cache[:3].any() and not cache[4:].any()
