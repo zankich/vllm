@@ -632,19 +632,37 @@ def qfn_hisparse_stage(
 
 
 def qfn_hisparse_workers(
-    vllm_config: VllmConfig,
+    vllm_config: VllmConfig, prefix_cached_states: bool = False
 ) -> list[dict[str, KVCacheLayerConfig]]:
     """The four TP2 x PP2 workers of a 48-layer QSA model: sources and their
     indexers on every 4th layer, linear attention on the rest, split 0-25 and
-    26-47 plus the draft source."""
+    26-47 plus the draft source. `prefix_cached_states` makes the linear-attention
+    states prefix-cached Mamba layers and adds a replicated short-conv state on
+    stage 0, as the production model has: the two state kinds split the states
+    into one-layer groups, so each stage holds groups it has no layer of."""
     sources = [index for index in range(48) if index % 4 == 3]
     mamba = [index for index in range(48) if index % 4 != 3]
     stage_layers = [(sources[:6], mamba[:20], None), (sources[6:], mamba[20:], 48)]
-    return [
+    workers = [
         with_hisparse_derived_layers(vllm_config, layers)
         for source_layers, mamba_layers, mtp_layer in stage_layers
         for layers in qfn_hisparse_stage(source_layers, mamba_layers, mtp_layer)
     ]
+    if prefix_cached_states:
+        conv = MambaSpec(
+            block_size=16,
+            shapes=((2, 64),),
+            dtypes=(torch.bfloat16,),
+            tp_replicated=True,
+            page_size_padded=512,
+        )
+        for index, layers in enumerate(workers):
+            for name, layer in layers.items():
+                if name.endswith("linear_attn"):
+                    layers[name] = mamba_layer(layer.spec, enable_prefix_caching=True)
+            if index < 2:
+                layers["model.conv"] = mamba_layer(conv, enable_prefix_caching=True)
+    return workers
 
 
 def with_hisparse_derived_layers(
