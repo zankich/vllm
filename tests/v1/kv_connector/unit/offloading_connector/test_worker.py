@@ -17,10 +17,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
@@ -918,3 +922,94 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def test_register_hisparse_groups_overlay_one_region():
+    """HiSparse device groups overlay one pool block from byte 0: each group
+    offloads its own span of the block through one region whose width is the
+    CPU chunk row, and row b of the region is block b of the pool."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _make_vllm_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    indexer_spec = AttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=HEAD_SIZE, dtype=DTYPE
+    )
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((BLOCK_SIZE, HEAD_SIZE),), dtypes=(DTYPE,)
+    )
+    indexer_page = indexer_spec.page_size_bytes
+    mamba_page = mamba_spec.page_size_bytes
+    indexer_span = 2 * indexer_page
+    assert indexer_span > mamba_page
+    # HiSparse rounds the pool block stride up past the largest group
+    block_stride = indexer_span + 192
+    size = NUM_BLOCKS * block_stride
+    indexer = make_kv_cache_group(
+        ["indexer0", "indexer1"],
+        indexer_spec,
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
+    mamba = make_kv_cache_group(
+        ["mamba0"],
+        mamba_spec,
+        MambaManager,
+        MambaManager.config(enable_prefix_caching=True),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=size,
+                layers=["indexer0", "indexer1"],
+                layer_stride=indexer_page,
+                block_stride=block_stride,
+            ),
+            KVCacheTensor(
+                size=size,
+                layers=["mamba0"],
+                layer_stride=mamba_page,
+                block_stride=block_stride,
+            ),
+        ],
+        kv_cache_groups=[indexer, mamba],
+        hisparse_host_num_blocks=NUM_BLOCKS,
+    )
+    device = DEVICE_TYPE or "cpu"
+    backing = torch.zeros(size, dtype=torch.int8, device=device)
+
+    def view(page: int, offset: int) -> torch.Tensor:
+        return backing.as_strided(
+            (NUM_BLOCKS, 1, 1, page), (block_stride, page, page, 1), offset
+        )
+
+    worker, offloading_spec = _make_worker(kv_cache_config, device=device)
+    worker.register_kv_caches(
+        {
+            "indexer0": view(indexer_page, 0),
+            "indexer1": view(indexer_page, indexer_page),
+            "mamba0": view(mamba_page, 0),
+        }
+    )
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    (region,) = canonical.tensors
+    row = build_offloading_config(
+        _make_vllm_config(), kv_cache_config
+    ).worker_kv_bytes_per_block
+    assert row == indexer_span
+    assert region.page_size_bytes == row
+    assert region.tensor.shape == (NUM_BLOCKS, row)
+    assert region.tensor.stride() == (block_stride, 1)
+    assert canonical.group_data_refs == [
+        [CanonicalKVCacheRef(0, indexer_span)],
+        [CanonicalKVCacheRef(0, mamba_page)],
+    ]
+    region.tensor[3] = 1
+    blocks = backing.view(NUM_BLOCKS, block_stride)
+    assert (blocks[3, :row] == 1).all()
+    assert not blocks[3, row:].any()
+    assert not blocks[:3].any() and not blocks[4:].any()

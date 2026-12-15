@@ -676,6 +676,43 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
 
 
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_hisparse_groups_overlay_one_cpu_chunk_row(hisparse: bool):
+    """HiSparse device groups overlay one pool block and a chunk holds one
+    group's blocks, so the row is the largest group's page, not their sum."""
+    indexer = make_kv_cache_group(
+        ["indexer"], _full_attention_spec(), role=KVCacheGroupRole.HISPARSE_INDEXER
+    )
+    mamba = _mamba_group(["mamba"])
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["source"], _full_attention_spec(), host_resident=True),
+            indexer,
+            mamba,
+        ],
+        hisparse_host_num_blocks=4 if hisparse else None,
+    )
+    config = _make_vllm_config()
+
+    worker = build_offloading_config(config, kv_cache_config)
+    scheduler = build_offloading_config(
+        config, generate_scheduler_kv_cache_config([kv_cache_config])
+    )
+
+    pages = (indexer.page_size_bytes, mamba.page_size_bytes)
+    if hisparse:
+        assert [group.group_id for group in worker.groups] == [1, 2]
+        assert worker.worker_kv_bytes_per_block == max(pages) < sum(pages)
+    else:
+        assert [group.group_id for group in worker.groups] == [0, 1, 2]
+        assert worker.worker_kv_bytes_per_block == sum(
+            group.page_size_bytes for group in kv_cache_config.kv_cache_groups
+        )
+    assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
+
+
 def test_zero_blocks_skips_tensor_layout_validation():
     kv_cache_config = _make_sizing_kv_cache_config(packed=False)
     kv_cache_config.num_blocks = 0

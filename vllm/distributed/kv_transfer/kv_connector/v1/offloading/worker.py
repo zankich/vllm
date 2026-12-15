@@ -148,8 +148,10 @@ class OffloadingConnectorWorker:
                     raise NotImplementedError
 
         # Packed layouts (e.g. DSv4) interleave all layers within each manager
-        # block: a layer view's block stride exceeds its page size. Offload the
-        # whole packed block as a single transfer region.
+        # block: a layer view's block stride exceeds its page size. HiSparse
+        # device groups overlay one pool block from byte 0, which a block ID gives
+        # to one group at a time. Either way, offload each group's span of the
+        # block from the block start through a single transfer region.
         packed_layer_name = next(
             (
                 layer_name
@@ -158,22 +160,31 @@ class OffloadingConnectorWorker:
             ),
             None,
         )
-        if (
-            packed_layer_name is not None
-            and kv_cache_config.hisparse_host_num_blocks is None
-        ):
-            (tensor,) = tensors_per_block[packed_layer_name]
+        hisparse = kv_cache_config.hisparse_host_num_blocks is not None
+        if hisparse or packed_layer_name is not None:
+            (tensor,) = tensors_per_block[
+                packed_layer_name or selected_groups[0].layer_names[0]
+            ]
             num_blocks = tensor.shape[0]
             block_stride = tensor.stride(0)
+            spans = [
+                max(
+                    tensors_per_block[name][0].storage_offset() + page_size_bytes[name]
+                    for name in group.layer_names
+                )
+                if hisparse
+                else block_stride
+                for group in selected_groups
+            ]
             packed_tensor = tensor.as_strided(
-                (num_blocks, block_stride),
+                (num_blocks, max(spans)),
                 (block_stride, 1),
                 storage_offset=0,
             )
             self._init_worker(
                 CanonicalKVCaches(
-                    [CanonicalKVCacheTensor(packed_tensor, block_stride)],
-                    [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
+                    [CanonicalKVCacheTensor(packed_tensor, max(spans))],
+                    [[CanonicalKVCacheRef(0, span)] for span in spans],
                 )
             )
             return

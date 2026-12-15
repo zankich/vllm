@@ -180,7 +180,10 @@ def build_offloading_config(
             default=worker_kv_bytes_per_block,
         )
     elif kv_cache_config.num_blocks > 0:
-        worker_kv_bytes_per_block = sum(
+        # HiSparse device groups overlay one pool block and a chunk holds one
+        # group's blocks, so the row is the largest group's page.
+        hisparse = kv_cache_config.hisparse_host_num_blocks is not None
+        worker_kv_bytes_per_block = (max if hisparse else sum)(
             group.page_size_bytes for _, group in selected_groups
         )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
