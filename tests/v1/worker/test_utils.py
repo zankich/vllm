@@ -14,7 +14,13 @@ import torch
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import CacheConfig, CUDAGraphMode
+from vllm.config import (
+    CacheConfig,
+    CUDAGraphMode,
+    DeviceConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -252,6 +258,24 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
     assert state.event.record.call_args_list == [call(state.stream)] * 2
     assert state.num_tokens == 4
     assert state.device_group_index == 1
+
+
+def test_hisparse_staging_capacity_covers_target_and_draft_rows():
+    """Two full forwards must remain staged until the mirror phase resets."""
+    vllm_config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8,
+            max_num_seqs=2,
+        ),
+    )
+
+    rows = hisparse_worker_module._max_slot_mapping_staging_rows(
+        vllm_config, max_num_reqs=2
+    )
+    assert rows == 18
 
 
 @pytest.mark.parametrize(
