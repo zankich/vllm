@@ -222,8 +222,17 @@ Indexer KV is transferred to its GPU cache group.
 
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
 normal prefix-cacheable GPU cache group. If `OffloadingConnector` is configured
-with HiSparse, it stores and restores that group through the generic KV
-offloading path; HiSparse continues to own only the main sparse-attention host tier.
+with HiSparse, it stores and restores that group, and every other
+prefix-cacheable group that is not host-resident (such as the linear-attention
+state of hybrid models), through the generic KV offloading path; HiSparse
+continues to own only the main sparse-attention host tier.
+
+On hybrid models the offloaded groups can have different block sizes. For
+example, a 16-token indexer page packs twice into a Mamba page, giving 32 and
+16 tokens per block. In that case, do not set `block_size` in
+`kv_connector_extra_config`: a single block size fails the equal-block-size
+check. Omit it, or set `blocks_per_chunk` (for example
+`{"blocks_per_chunk": 1}`) so each group keeps its own block size.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the device indexer prefix, the scheduler asks
