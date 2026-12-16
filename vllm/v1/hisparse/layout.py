@@ -268,6 +268,7 @@ def _fill_hisparse_groups(
         if layer_spec.is_index_group_leader or not hot_units:
             hot_units.append([])
         hot_units[-1].append((layer_name, layer_spec))
+    unit_pages = [sum(spec.page_size_bytes for _, spec in unit) for unit in hot_units]
 
     device_groups: list[KVCacheGroup] = []
     hot_groups: list[KVCacheGroup] = []
@@ -299,18 +300,26 @@ def _fill_hisparse_groups(
                 )
             )
 
-    current: list[tuple[str, AttentionSpec]] = []
-    current_page = 0
-    for unit in hot_units:
-        unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
-            append_hot_group(current)
-            current = []
-            current_page = 0
-        current.extend(unit)
-        current_page += unit_page
-    if current:
-        append_hot_group(current)
+    def place_units(
+        num_groups: int,
+    ) -> tuple[list[int], list[list[tuple[str, AttentionSpec]]]]:
+        pages = [0] * num_groups
+        layers: list[list[tuple[str, AttentionSpec]]] = [[] for _ in pages]
+        for page, unit in zip(unit_pages, hot_units):
+            index = pages.index(min(pages))
+            pages[index] += page
+            layers[index].extend(unit)
+        return pages, layers
+
+    # Each unit in layer order joins the least-filled of the fewest groups that
+    # fit the limit, spreading every group over the model's layers and so over
+    # its pipeline stages.
+    page_limit = max(hot_group_page_limit, *unit_pages)
+    num_groups = 1
+    while max(place_units(num_groups)[0]) > page_limit:
+        num_groups += 1
+    for layers in place_units(num_groups)[1]:
+        append_hot_group(layers)
 
     host_group = KVCacheGroup.from_layers(
         {
