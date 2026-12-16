@@ -163,14 +163,19 @@ class OffloadingConnectorWorker:
         hisparse = kv_cache_config.hisparse_host_num_blocks is not None
         if hisparse or packed_layer_name is not None:
             (tensor,) = tensors_per_block[
-                packed_layer_name or selected_groups[0].layer_names[0]
+                packed_layer_name or next(iter(tensors_per_block))
             ]
             num_blocks = tensor.shape[0]
             block_stride = tensor.stride(0)
+            # A pipeline stage may hold no layer of an offloaded group.
             spans = [
                 max(
-                    tensors_per_block[name][0].storage_offset() + page_size_bytes[name]
-                    for name in group.layer_names
+                    (
+                        tensors_per_block[name][0].storage_offset()
+                        + page_size_bytes[name]
+                        for name in group.layer_names
+                    ),
+                    default=0,
                 )
                 if hisparse
                 else block_stride
@@ -184,7 +189,7 @@ class OffloadingConnectorWorker:
             self._init_worker(
                 CanonicalKVCaches(
                     [CanonicalKVCacheTensor(packed_tensor, max(spans))],
-                    [[CanonicalKVCacheRef(0, span)] for span in spans],
+                    [[CanonicalKVCacheRef(0, span)] if span else [] for span in spans],
                 )
             )
             return

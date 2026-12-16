@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from copy import copy
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -1013,3 +1014,59 @@ def test_register_hisparse_groups_overlay_one_region():
     assert (blocks[3, :row] == 1).all()
     assert not blocks[3, row:].any()
     assert not blocks[:3].any() and not blocks[4:].any()
+
+
+@pytest.mark.parametrize("num_stages", [1, 2])
+def test_register_hisparse_qfn_workers_fit_the_chunk_row(monkeypatch, num_stages):
+    """On the QFN shape each Mamba state is its own group, so a pipeline stage
+    holds offloaded groups it has no layer of. Every worker registers such a
+    group with no transfer, and its one region is the chunk row the scheduler
+    sizes for all stages."""
+    from tests.v1.core.utils import qfn_hisparse_workers
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _plan_hisparse_stages,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+        get_offloading_group_ids,
+    )
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    vllm_config, configs = _plan_hisparse_stages(
+        monkeypatch,
+        num_stages,
+        lambda vllm_config: qfn_hisparse_workers(vllm_config, num_stages),
+    )
+    *workers, scheduler_kv_cache_config = configs
+    row = build_offloading_config(
+        vllm_config, scheduler_kv_cache_config
+    ).worker_kv_bytes_per_block
+
+    for kv_cache_config in workers[::2]:
+        groups = [
+            kv_cache_config.kv_cache_groups[group_id]
+            for group_id in get_offloading_group_ids(kv_cache_config)
+        ]
+        assert any(not group.layer_names for group in groups) == (num_stages == 2)
+        device_config = copy(kv_cache_config)
+        device_config.kv_cache_tensors = [
+            tensor
+            for tensor in kv_cache_config.kv_cache_tensors
+            if not tensor.host_resident
+        ]
+        kv_caches = allocate_kv_cache(
+            device_config,
+            torch.device("cpu"),
+            KVCacheLayout.BLNHC,
+            [group.block_size for group in kv_cache_config.kv_cache_groups],
+        )
+        worker, offloading_spec = _make_worker(kv_cache_config, device="cpu")
+        worker.register_kv_caches(kv_caches)
+
+        canonical = offloading_spec.get_worker.call_args[0][0]
+        (region,) = canonical.tensors
+        assert region.page_size_bytes == row
+        assert canonical.group_data_refs == [
+            [CanonicalKVCacheRef(0, group.page_size_bytes)] if group.layer_names else []
+            for group in groups
+        ]
