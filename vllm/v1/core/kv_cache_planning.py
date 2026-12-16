@@ -1327,7 +1327,7 @@ def _project_kv_cache_groups_to_worker(
                 kv_cache_specs={
                     name: group.kv_cache_specs[name] for name in worker_layer_names
                 },
-                unprojected_specs=group.distinct_specs,
+                unprojected_kv_cache_specs=group.global_kv_cache_specs,
             )
         )
     return projected_groups
@@ -1346,7 +1346,10 @@ def get_pipeline_stages(
         KVCacheStage(
             bytes_per_block=_pool_bytes_per_block_from_builder(
                 builder, vllm_config, config.kv_cache_groups
-            )
+            ),
+            layer_names=frozenset(
+                name for group in config.kv_cache_groups for name in group.layer_names
+            ),
         )
         for config in kv_cache_configs[::workers_per_stage]
     )

@@ -1172,7 +1172,7 @@ def _whole_row_draft_worker(
                 {name: spec} if name in layers else {},
                 FullAttentionManager.config(),
                 _ROW_BLOCK,
-                unprojected_specs=(spec,),
+                unprojected_kv_cache_specs={name: spec},
             )
             for name, spec in (("target", target), ("draft", draft))
         ],
@@ -2796,6 +2796,9 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
 _PP_TARGET_LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
 # A speculative draft's layer, held by the last prefill PP stage.
 _PP_DRAFT_LAYER = "model.layers.4.self_attn.attn"
+# The layers of a model that has a draft; every PP stage of one config names
+# the same set.
+_PP_MODEL_LAYERS = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
 
 
 class _NotifyingNixl(_RecordingNixl):
@@ -2858,9 +2861,14 @@ def _make_pp_attn_worker(
     kernel_block_size=4,
     nixl_wrapper=_RecordingNixl,
     layout=KVCacheLayout.LBHNC,
+    model_layers=_PP_MODEL_LAYERS,
 ):
     """Pull worker holding `layer_names` of a model with full-attention
     `_PP_TARGET_LAYERS` and a draft's `_PP_DRAFT_LAYER`.
+
+    `model_layers` names the layers of that model, `_PP_TARGET_LAYERS` alone
+    when it has no draft layer; every worker of one config must pass the same
+    list, so each stage reports the same whole-group layers.
 
     With `hma` the draft layer is sliding-window, in a cache group of its own
     that a PP stage keeps without layers. Each group's layers get their own
@@ -2876,23 +2884,28 @@ def _make_pp_attn_worker(
     spec = AttentionSpec(**kwargs)
     full = FullAttentionManager.config()
 
-    def make_group(names, manager_config):
-        # As projected onto a PP stage: it keeps the whole group's specs, so a
-        # stage holding none of the group's layers still knows its cache kind.
+    def make_group(names, global_names, manager_config):
+        # As projected onto a PP stage: it keeps the whole group's per-layer
+        # specs, so a stage holding none of the group's layers still knows its
+        # cache kind.
         return KVCacheGroup(
             dict.fromkeys(names, spec),
             manager_config,
             block_size,
-            unprojected_specs=(spec,),
+            unprojected_kv_cache_specs=dict.fromkeys(global_names, spec),
         )
 
     if hma:
+        whole_target = [name for name in model_layers if name != _PP_DRAFT_LAYER]
+        whole_draft = [name for name in model_layers if name == _PP_DRAFT_LAYER]
         groups = [
-            make_group(target, full),
-            make_group(draft, SlidingWindowManager.config(sliding_window=8)),
+            make_group(target, whole_target, full),
+            make_group(
+                draft, whole_draft, SlidingWindowManager.config(sliding_window=8)
+            ),
         ]
     else:
-        groups = [make_group(target + draft, full)]
+        groups = [make_group(target + draft, model_layers, full)]
     page = spec.page_size_bytes
     raw: torch.Tensor | None = None
     tensors: list[KVCacheTensor] = []
@@ -3001,12 +3014,14 @@ def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint):
         "decode",
         _PP_TARGET_LAYERS,
         hma=False,
+        model_layers=_PP_TARGET_LAYERS,
         layout=layout if packed_endpoint in ("local", "both") else KVCacheLayout.LBHNC,
     )
     peer = _make_pp_attn_worker(
         "prefill",
         _PP_TARGET_LAYERS[:2],
         hma=False,
+        model_layers=_PP_TARGET_LAYERS,
         layout=layout if packed_endpoint in ("remote", "both") else KVCacheLayout.LBHNC,
     )
     wrapper = decode.nixl_wrapper
@@ -3205,6 +3220,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
             layers,
             hma=False,
             pp_stage=(rank, 2),
+            model_layers=_PP_TARGET_LAYERS,
             block_size=16,
             kernel_block_size=16,
             num_blocks=16,
@@ -3216,6 +3232,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         "decode",
         _PP_TARGET_LAYERS,
         hma=False,
+        model_layers=_PP_TARGET_LAYERS,
         block_size=16,
         kernel_block_size=16,
         num_blocks=16,
@@ -3479,13 +3496,23 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
 @pytest.mark.cpu_test
 def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
     """A local layer no prefill PP stage holds would keep stale KV."""
-    decode = _make_pp_attn_worker("decode", _PP_TARGET_LAYERS, hma=False)
+    decode = _make_pp_attn_worker(
+        "decode", _PP_TARGET_LAYERS, hma=False, model_layers=_PP_TARGET_LAYERS
+    )
     stages = [
         _make_pp_attn_worker(
-            "prefill", _PP_TARGET_LAYERS[:1], hma=False, pp_stage=(0, 2)
+            "prefill",
+            _PP_TARGET_LAYERS[:1],
+            hma=False,
+            pp_stage=(0, 2),
+            model_layers=_PP_TARGET_LAYERS,
         ),
         _make_pp_attn_worker(
-            "prefill", _PP_TARGET_LAYERS[2:], hma=False, pp_stage=(1, 2)
+            "prefill",
+            _PP_TARGET_LAYERS[2:],
+            hma=False,
+            pp_stage=(1, 2),
+            model_layers=_PP_TARGET_LAYERS,
         ),
     ]
     decode.add_remote_agent(

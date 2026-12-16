@@ -67,6 +67,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -811,6 +812,14 @@ def test_pipeline_stages_describe_every_stage():
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
+    assert [stage.layer_names for stage in stages] == [set(stage0), set(stage1)]
+
+
+def test_pipeline_stage_requires_layer_names():
+    """A stage without layer names would narrow the whole model's layers to
+    none."""
+    with pytest.raises(TypeError, match="layer_names"):
+        KVCacheStage(bytes_per_block=1)  # ty: ignore[missing-argument]
 
 
 @pytest.mark.parametrize("stage_layers", [["other"], ["mixed_mla", "attn1"]])
@@ -847,6 +856,20 @@ def test_group_on_pp_stage_keeps_the_whole_groups_specs(stage_layers):
         g.uses_slot_mapping for g in global_groups
     ]
     assert prefix_lookup_groups(projected) == prefix_lookup_groups(global_groups)
+
+
+def test_projected_group_keeps_every_layers_spec():
+    """A stage holding some of a group's layers still describes every layer of
+    the whole group, so a per-layer byte count spans the model."""
+    spec = new_kv_cache_spec()
+    group = new_kv_cache_group(["a", "b", "c"], spec)
+    (projected,) = kv_cache_planning._project_kv_cache_groups_to_worker(
+        [group], {"a": full_layer(spec)}
+    )
+
+    assert projected.layer_names == ["a"]
+    assert list(projected.global_kv_cache_specs) == ["a", "b", "c"]
+    assert projected.distinct_specs == group.distinct_specs
 
 
 def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
