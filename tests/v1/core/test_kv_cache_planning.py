@@ -24,7 +24,7 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     new_mla_spec,
     new_sliding_window_layer,
-    qsa_hisparse_layer_configs,
+    qfn_hisparse_stage,
     qsa_hisparse_stage,
     sliding_window_layer,
     uniform_spec,
@@ -368,34 +368,6 @@ def test_hisparse_stage_without_host_layers_raises(monkeypatch):
         get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
 
 
-def qfn_hisparse_stage(
-    host_layers: list[int],
-    mamba_layers: list[int],
-    mtp_layer: int | None,
-) -> list[dict[str, KVCacheLayerConfig]]:
-    """One pipeline stage of a production-like QSA shape, on its two TP ranks:
-    16-token blocks, one of the model's two KV heads per rank, head size 32, bf16,
-    a 64-wide top-k buffer, 16-dimension indexers holding four tokens per state,
-    and a 128-wide linear-attention state. Every value here sets a page size. The
-    state makes the Mamba group's page 18432 B, the hot group page limit, which
-    nine of the 2048 B hot pages fit: the shape's 13 host layers need two hot
-    groups."""
-    return qsa_hisparse_layer_configs(
-        host_layers,
-        host_layers,
-        mamba_layers,
-        mtp_layer,
-        block_size=16,
-        num_kv_heads=1,
-        total_num_kv_heads=2,
-        head_size=32,
-        topk_buffer_width=64,
-        indexer_head_size=16,
-        indexer_tokens_per_state=4,
-        mamba_state_size=128,
-    )
-
-
 def test_hisparse_groups_span_both_pipeline_stages(monkeypatch):
     """A QSA model of 48 layers with indexers and linear attention, split 0-25 and
     26-47 plus the draft layer, keeps a layer of every HiSparse device pool group
@@ -465,9 +437,9 @@ def test_hisparse_hot_groups_hold_units_in_fewest_groups(
 ):
     """Index-group units of 2048 B host pages, a leader and its followers, fill
     the 10240 B linear-attention page. Each unit in layer order joins the group
-    holding the fewest bytes, over the fewest groups that fit the page, so
-    unequal units take no more groups than packing them in order and equal
-    units alternate between the groups. A unit larger than the page sits alone.
+    holding the fewest bytes, over the fewest groups for which that placement
+    fits within the larger of the page and the largest unit, so equal units
+    alternate between the groups and a unit larger than the page sits alone.
     The layout stays unresolved, so the page is not widened to the pool block a
     resolved layout would give the oversize unit."""
     monkeypatch.setattr(

@@ -311,9 +311,10 @@ def _fill_hisparse_groups(
             layers[index].extend(unit)
         return pages, layers
 
-    # Each unit in layer order joins the least-filled of the fewest groups that
-    # fit the limit, spreading every group over the model's layers and so over
-    # its pipeline stages.
+    # Each unit in layer order joins the least-filled group, over the fewest
+    # groups for which that placement fits within the larger of the page limit
+    # and the largest unit, so ordinary groups can fill up to an oversize
+    # unit's size.
     page_limit = max(hot_group_page_limit, *unit_pages)
     num_groups = 1
     while max(place_units(num_groups)[0]) > page_limit:
