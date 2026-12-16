@@ -602,7 +602,7 @@ class OffloadingConnectorScheduler:
         build_connector_meta. Recover instead of deadlocking.
         """
         if self._step_region is not None:
-            logger.error(
+            logger.warning(
                 "Offloading manager lock was left held by a previous "
                 "schedule(); releasing it before continuing."
             )

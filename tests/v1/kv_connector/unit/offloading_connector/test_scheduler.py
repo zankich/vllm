@@ -4096,6 +4096,33 @@ def test_step_releases_the_manager_before_the_model_runs(request_runner):
     assert lock.__enter__.call_count == lock.__exit__.call_count
 
 
+def test_step_left_open_by_a_failed_schedule_is_released_with_a_warning(
+    request_runner, caplog_vllm
+):
+    """A schedule() that raised mid-step leaves the manager held. The next
+    hook recovers it and reports the recovery as a warning, not an error."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    runner.manager.lookup.side_effect = RuntimeError("lookup failed")
+    runner.new_request(token_ids=[1] * 8)
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        runner.scheduler.schedule()
+
+    runner.connector_scheduler.update_connector_output(KVConnectorOutput())
+
+    lock = runner.manager.lock
+    assert lock.__enter__.call_count == lock.__exit__.call_count
+    recovered = [
+        record
+        for record in caplog_vllm.records
+        if "left held by a previous schedule()" in record.getMessage()
+    ]
+    assert [record.levelname for record in recovered] == ["WARNING"]
+
+
 def test_has_pending_push_work_follows_the_manager_report(request_runner):
     """It returns the pending flag the manager last reported without entering
     the manager, and True before the first report."""
