@@ -614,6 +614,66 @@ def qsa_hisparse_stage(
     )
 
 
+def qfn_hisparse_stage(
+    host_layers: list[int], mamba_layers: list[int], mtp_layer: int | None
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of the production-like QSA shape, on its two TP ranks:
+    one of the model's two KV heads per rank, head size 32, bf16, a 64-wide
+    top-k buffer, 16-dimension indexers holding four tokens per state, and a
+    128-wide linear-attention state."""
+    return qsa_hisparse_layer_configs(
+        host_layers,
+        host_layers,
+        mamba_layers,
+        mtp_layer,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=64,
+        mamba_state_size=128,
+    )
+
+
+def qfn_hisparse_workers(
+    vllm_config: VllmConfig, num_stages: int = 2
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """The TP2 workers of a 48-layer QSA model over `num_stages` (1 or 2)
+    pipeline stages: host layers and their indexers on every 4th layer, linear
+    attention on the rest, split 0-25 and 26-47 plus the draft host layer.
+    The linear-attention states are prefix-cached and stage 0 adds a replicated
+    short-conv state, as the production model has: the two state kinds split
+    the states into one-layer groups, so a stage holds groups it has no layer
+    of."""
+    assert num_stages in (1, 2)
+    hosts = [index for index in range(48) if index % 4 == 3]
+    mamba = [index for index in range(48) if index % 4 != 3]
+    stage_layers = (
+        [(hosts, mamba, 48)]
+        if num_stages == 1
+        else [(hosts[:6], mamba[:20], None), (hosts[6:], mamba[20:], 48)]
+    )
+    workers = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for host_layers, mamba_layers, mtp_layer in stage_layers
+        for layers in qfn_hisparse_stage(host_layers, mamba_layers, mtp_layer)
+    ]
+    conv = MambaSpec(
+        block_size=16,
+        shapes=((2, 64),),
+        dtypes=(torch.bfloat16,),
+        tp_replicated=True,
+        page_size_padded=512,
+    )
+    for index, layers in enumerate(workers):
+        for name, layer in layers.items():
+            if name.endswith("linear_attn"):
+                layers[name] = mamba_layer(layer.spec, enable_prefix_caching=True)
+        if index < 2:
+            layers["model.conv"] = mamba_layer(conv, enable_prefix_caching=True)
+    return workers
+
+
 def with_hisparse_derived_layers(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:

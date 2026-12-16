@@ -180,12 +180,26 @@ def build_offloading_config(
             default=worker_kv_bytes_per_block,
         )
     elif kv_cache_config.num_blocks > 0:
-        # HiSparse device groups overlay one pool block and a chunk holds one
-        # group's blocks, so the row is the largest group's page.
-        hisparse = kv_cache_config.hisparse_host_num_blocks is not None
-        worker_kv_bytes_per_block = (max if hisparse else sum)(
-            group.page_size_bytes for _, group in selected_groups
-        )
+        if kv_cache_config.hisparse_host_num_blocks is None:
+            worker_kv_bytes_per_block = sum(
+                group.page_size_bytes for _, group in selected_groups
+            )
+        else:
+            # HiSparse device groups overlay one pool block and a chunk holds
+            # one group's blocks: size the row by the largest group's share of
+            # any stage, so the scheduler and every worker agree.
+            worker_kv_bytes_per_block = max(
+                (
+                    sum(
+                        spec.page_size_bytes
+                        for name, spec in group.global_kv_cache_specs.items()
+                        if name in stage.layer_names
+                    )
+                    for stage in kv_cache_config.pipeline_stages
+                    for _, group in selected_groups
+                ),
+                default=max(group.page_size_bytes for _, group in selected_groups),
+            )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,

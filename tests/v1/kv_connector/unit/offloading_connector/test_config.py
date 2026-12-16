@@ -2,12 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+from tests.v1.core.utils import (
+    get_kv_cache_configs,
+    hisparse_pp_vllm_config,
+    qfn_hisparse_workers,
+    qsa_hisparse_stage,
+    with_hisparse_derived_layers,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -22,7 +30,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.core.kv_cache_planning import (
+    get_pipeline_stages,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -30,6 +41,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -716,6 +728,91 @@ def test_hisparse_groups_overlay_one_cpu_chunk_row(hisparse: bool):
             group.page_size_bytes for group in kv_cache_config.kv_cache_groups
         )
     assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
+
+
+def _plan_hisparse_stages(
+    monkeypatch,
+    num_stages: int,
+    workers: Callable[[VllmConfig], list[dict[str, KVCacheLayerConfig]]],
+) -> tuple[VllmConfig, list[KVCacheConfig]]:
+    """Plan TP2 HiSparse workers as the engine core does, every worker and the
+    scheduler's config last, each holding every stage's layers."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=num_stages,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    layer_configs = workers(vllm_config)
+    configs = get_kv_cache_configs(
+        vllm_config, layer_configs, [2**22] * len(layer_configs)
+    )
+    pipeline_stages = get_pipeline_stages(vllm_config, configs)
+    configs.append(generate_scheduler_kv_cache_config(configs))
+    for kv_cache_config in configs:
+        kv_cache_config.pipeline_stages = pipeline_stages
+    return vllm_config, configs
+
+
+def test_hisparse_offload_row_spans_the_widest_stage(monkeypatch):
+    """A group's page is the share of its layers one stage holds, and the
+    scheduler reads stage 0's. Two host layers and their indexers land on stage
+    0 and three on stage 1, so every config sizes the row by stage 1's."""
+    vllm_config, configs = _plan_hisparse_stages(
+        monkeypatch,
+        2,
+        lambda vllm_config: [
+            with_hisparse_derived_layers(vllm_config, layers)
+            for layers in qsa_hisparse_stage([0, 1]) + qsa_hisparse_stage([2, 3, 4])
+        ],
+    )
+    rows = [build_offloading_config(vllm_config, c) for c in configs]
+
+    (group_id,) = (group.group_id for group in rows[0].groups)
+    stage_pages = [c.kv_cache_groups[group_id].page_size_bytes for c in configs]
+    # 4 states x 16 dimensions x 2 bytes = 128 B per indexer page.
+    assert stage_pages == [2 * 128, 2 * 128, 3 * 128, 3 * 128, 2 * 128]
+    assert {row.worker_kv_bytes_per_block for row in rows} == {3 * 128}
+
+
+@pytest.mark.parametrize("num_stages", [1, 2])
+def test_hisparse_offload_row_holds_one_group_block(monkeypatch, num_stages: int):
+    """A chunk holds one offloaded group's blocks, so the row is the largest
+    block one group holds on any stage, not the sum over groups. On the QFN
+    shape that is the indexer's share of a stage: its twelve 128 B pages at one
+    stage, six on each of two. Each Mamba state is its own 512 B group, which
+    a stage may hold no layer of. The stages also name the device-pool layers,
+    which no offloaded group holds, so they add nothing to the row."""
+    vllm_config, configs = _plan_hisparse_stages(
+        monkeypatch,
+        num_stages,
+        lambda vllm_config: qfn_hisparse_workers(vllm_config, num_stages),
+    )
+    rows = [build_offloading_config(vllm_config, c) for c in configs]
+
+    indexer_id, *state_ids = (group.group_id for group in rows[0].groups)
+    assert len(state_ids) == 37
+    assert all(
+        any(name.endswith(HISPARSE_DEVICE_SUFFIX) for name in stage.layer_names)
+        for stage in configs[0].pipeline_stages
+    )
+    indexer_block = 12 // num_stages * 128
+    for c in configs:
+        assert c.kv_cache_groups[indexer_id].page_size_bytes == indexer_block
+        state_blocks = {c.kv_cache_groups[i].page_size_bytes for i in state_ids}
+        assert state_blocks == ({512} if num_stages == 1 else {0, 512})
+    assert {row.worker_kv_bytes_per_block for row in rows} == {indexer_block}
+    # At one stage the row is the one the config sizes without stages.
+    if num_stages == 1:
+        configs[0].pipeline_stages = ()
+        stageless = build_offloading_config(vllm_config, configs[0])
+        assert stageless.worker_kv_bytes_per_block == indexer_block
 
 
 def test_zero_blocks_skips_tensor_layout_validation():
