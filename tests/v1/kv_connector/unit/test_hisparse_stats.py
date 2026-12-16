@@ -3,12 +3,14 @@
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.stats import (
     HiSparseKVConnectorStats,
 )
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 
 def test_is_empty_on_fresh_stats():
@@ -70,6 +72,34 @@ def test_aggregate_skips_empty_stats():
     stats.aggregate(HiSparseKVConnectorStats())
 
     assert stats.data["cache_hits"] == [2]
+
+
+def test_aggregator_sums_snapshots_from_every_pipeline_stage_and_tp_rank():
+    """Ranks snapshot on their own clocks, so one step can carry a different
+    number of snapshots per rank; the engine total must count every one."""
+    # Ranks 0-1 are pipeline stage 0, ranks 2-3 stage 1; rank 1 has none.
+    snapshots = [[(7, 1)], [], [(30, 3), (40, 4)], [(500, 5)]]
+    outputs: list[ModelRunnerOutput | None] = []
+    for rank_snapshots in snapshots:
+        stats = HiSparseKVConnectorStats()
+        for hits, misses in rank_snapshots:
+            stats.record_snapshot(hits, misses, misses * 512)
+        outputs.append(
+            ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput(kv_connector_stats=stats)
+            )
+        )
+
+    output = KVOutputAggregator(len(outputs)).aggregate(outputs, output_rank=2)
+
+    assert output is not None and output.kv_connector_output is not None
+    stats = output.kv_connector_output.kv_connector_stats
+    assert stats is not None
+    assert stats.reduce() == {
+        "HiSparse hot-buffer hits": 577,
+        "HiSparse hot-buffer misses": 13,
+        "HiSparse host-to-device bytes": 13 * 512,
+    }
 
 
 def test_build_kv_connector_stats_round_trip():
