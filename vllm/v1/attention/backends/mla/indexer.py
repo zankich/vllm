@@ -31,6 +31,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
+    mqa_logits_use_sm80_kernels,
     native_next_n_supported,
 )
 from vllm.utils.math_utils import round_down
@@ -962,6 +963,17 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
     )
 
 
+def _deep_gemm_schedules_decode() -> bool:
+    """Whether decode steps plan DeepGEMM's paged-logits schedule: not on SM8x,
+    whose logits kernels take none (DeepGEMM is bundled but has no SM8x
+    kernels)."""
+    return (
+        current_platform.is_cuda()
+        and has_deep_gemm()
+        and not mqa_logits_use_sm80_kernels()
+    )
+
+
 def _supports_native_decode(next_n: int) -> bool:
     """Whether decode can pass `next_n` Q rows per request to the kernel
     instead of flattening to one single-token row per query, which re-reads
@@ -1889,7 +1901,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
-            if current_platform.is_cuda() and has_deep_gemm():
+            if _deep_gemm_schedules_decode():
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
@@ -1973,7 +1985,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
 
-        if current_platform.is_cuda() and has_deep_gemm():
+        if _deep_gemm_schedules_decode():
             # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
