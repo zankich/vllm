@@ -28,6 +28,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+from vllm.models.mistral.mistral5.nvidia.e4m3 import e4m3fn_bits, soft_fp8
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
@@ -96,29 +97,6 @@ def _padded_indexer_num_heads(num_heads: int) -> int:
     )
 
 
-def _soft_fp8() -> bool:
-    """Whether Triton must encode FP8 E4M3 itself (no FP8 below SM89)."""
-    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
-
-
-@triton.jit
-def _e4m3fn_bits(x: tl.tensor) -> tl.tensor:
-    """FP8 E4M3FN bytes of FP32 `x` (|x| <= 448), rounded to nearest even
-    with integer operations, as the SM89+ conversion would."""
-    bits = x.to(tl.uint32, bitcast=True)
-    sign = (bits >> 24) & 0x80
-    mag = bits & 0x7FFFFFFF
-    # Normals: round the 23-bit mantissa to 3 bits (a carry bumps the
-    # exponent), then rebias the exponent from 127 to 7.
-    normal = ((mag + 0x7FFFF + ((mag >> 20) & 1)) >> 20) - (120 << 3)
-    # Below 2^-6, multiples of 2^-9: the FP32 add rounds a * 2^9 to an integer
-    # in the low mantissa bits (8 is the smallest normal, 2^-6).
-    scaled = mag.to(tl.float32, bitcast=True) * 512.0 + 8388608.0
-    subnormal = scaled.to(tl.uint32, bitcast=True) & 0x7FFFFF
-    code = tl.where(mag < 0x3C800000, subnormal, normal)
-    return (code | sign).to(tl.uint8)
-
-
 @triton.jit
 def _ue8m0_scale_from_amax(
     amax: tl.tensor,
@@ -177,7 +155,7 @@ def _fused_indexer_q_quant_scale_kernel(
         )
         quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX)
         if SOFT_FP8:
-            tl.store(out_base + offsets, _e4m3fn_bits(quant), mask=mask)
+            tl.store(out_base + offsets, e4m3fn_bits(quant), mask=mask)
         else:
             tl.store(
                 out_base + offsets, quant.to(q_fp8_ptr.dtype.element_ty), mask=mask
@@ -244,14 +222,14 @@ def _mistral5_indexer_q_quant_scale(
         topk_ptr = q
 
     fp8_min, fp8_max = get_fp8_min_max()
-    soft_fp8 = _soft_fp8()
+    soft = soft_fp8()
     _fused_indexer_q_quant_scale_kernel[(num_tokens, n_heads_padded)](
         q,
         q.stride(0),
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8.view(torch.uint8) if soft_fp8 else q_fp8,
+        q_fp8.view(torch.uint8) if soft else q_fp8,
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -268,7 +246,7 @@ def _mistral5_indexer_q_quant_scale(
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
-        SOFT_FP8=soft_fp8,
+        SOFT_FP8=soft,
         num_warps=1,
     )
     return q_fp8, weights_out
@@ -316,7 +294,7 @@ def _fp8_quant_and_cache_write(
     )
     k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX)
     if SOFT_FP8:
-        k_fp8 = _e4m3fn_bits(k_fp8)
+        k_fp8 = e4m3fn_bits(k_fp8)
     else:
         k_fp8 = k_fp8.to(tl.float8e4b8 if USE_FNUZ else tl.float8e4nv)
 
@@ -432,8 +410,8 @@ def _mistral5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
-    soft_fp8 = _soft_fp8()
-    if soft_fp8:
+    soft = soft_fp8()
+    if soft:
         cache_fp8_ptr = indexer_k_cache.view(torch.uint8)
     elif indexer_k_cache.dtype == torch.uint8:
         cache_fp8_ptr = indexer_k_cache.view(current_platform.fp8_dtype())
@@ -460,7 +438,7 @@ def _mistral5_indexer_k_norm_cache_write(
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
         FP8_MAX=float(get_fp8_min_max()[1]),
         USE_FNUZ=current_platform.is_fp8_fnuz(),
-        SOFT_FP8=soft_fp8,
+        SOFT_FP8=soft,
         num_warps=1,
     )
 
