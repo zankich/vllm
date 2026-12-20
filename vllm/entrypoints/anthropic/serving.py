@@ -379,10 +379,12 @@ class AnthropicServingMessages(OpenAIServingChat):
     def _renderer_keeps_inline_system(online_renderer: OnlineRenderer) -> bool:
         """Probe a non-jinja renderer (e.g. DeepSeek V4.1's encoder).
 
-        Inline system messages must render in order as distinct system turns,
-        and a trailing one must still be followed by the generation prompt.
-        DeepSeek V4 appends their text to the user turn, V3.2 puts it after the
-        generation prompt, and Mistral moves it into the last user turn.
+        Inline system messages must render in order as distinct system turns.
+        A trailing one must either be followed by the generation prompt or
+        close its own turn exactly as in the longer conversation, as Mistral's
+        v7+ tokenizers do. DeepSeek V4 appends their text to the user turn,
+        V3.2 puts it unclosed after the generation prompt, and older Mistral
+        tokenizers move it into the last user turn.
         """
         markers = ("SYSA", "USRA", "SYSB", "USRB")
         messages: list[Any] = [
@@ -426,7 +428,10 @@ class AnthropicServingMessages(OpenAIServingChat):
         if not system_separator.strip() or system_separator == separator(as_user):
             return False
         generation_prompt = full[positions[-1] + len(markers[-1]) :]
-        return trailing.endswith(markers[2] + generation_prompt)
+        closing = trailing[positions[2] + len(markers[2]) :]
+        return trailing.endswith(markers[2] + generation_prompt) or (
+            full.startswith(trailing) and bool(closing.strip())
+        )
 
     @staticmethod
     def _convert_image_source_to_url(source: dict[str, Any]) -> str:
