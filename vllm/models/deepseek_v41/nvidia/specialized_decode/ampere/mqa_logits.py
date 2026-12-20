@@ -50,10 +50,13 @@ so a row costs its candidates (`2048 * 8` keys) whatever its length. The
 kernel scores the row's first `min(count, ceil(len / block))` candidate
 slots, where its valid blocks must lie, and writes that many blocks' keys as
 the row's compact length; a `-1` slot or a key at or past the row's length
-scores `-inf`. A key scores the same bits as in a dense launch. Compact rows also
-take SM90's FP8 index cache (pages of 128-byte E4M3 keys, then their FP32
-scales) and FP8 queries whose scales the head weights carry: a key then
-scores `scale * sum_h weights[m, h] * relu(q[m, h] . k)`.
+scores `-inf`. A key scores the same bits as in a dense launch.
+
+Every row kind also takes SM90's FP8 index keys (128-byte E4M3 keys, each with
+an FP32 scale: in the cache, pages of keys then their scales; gathered,
+values `[N, 128]` and scales `[N, 4]` bytes) and FP8 queries whose scales the
+head weights carry: a key then scores
+`scale * sum_h weights[m, h] * relu(q[m, h] . k)`.
 """
 
 from functools import cache
@@ -130,7 +133,6 @@ class MqaLogits:
         assert candidate_block == 0 or (
             paged and group == 1 and KEYS % candidate_block == 0
         )
-        assert not fp8 or candidate_block > 0
         self.paged = paged
         self.heads = heads
         # Rows of one request a CTA scores together (they share its keys).
@@ -178,7 +180,7 @@ class MqaLogits:
             ]
             k: cute.struct.Align[cute.struct.MemRange[BFloat16, KEYS * DIM], 1024]
             w: cute.struct.MemRange[Float32, self.group * self.heads]
-            # A compact tile's key scales (FP8) or ones (MXFP4); 0: no key.
+            # A tile's key scales (FP8) or ones (compact MXFP4); 0: no key.
             scale: cute.struct.MemRange[Float32, KEYS]
 
         # 256 threads as 16 rows x 16 vectors of eight BF16 (one 128-dim row
@@ -267,6 +269,8 @@ class MqaLogits:
             length = cutlass.max(length, lengths[r])
             row_lengths[r] = lengths[r]
         block = self.candidate_block
+        # Per-key scales: FP8 keys, or compact rows' missing keys.
+        scaled = self.fp8 or block > 0
         positions = length
         if cutlass.const_expr(block > 0):
             # The listed blocks' keys.
@@ -385,13 +389,16 @@ class MqaLogits:
                                 scales = base + Int64(block_size) * 64 + offset * 4
                         else:
                             index = Int64(start + key)
-                            values = k_values + index * 64
+                            if cutlass.const_expr(self.fp8):
+                                values = k_values + index * DIM
+                            else:
+                                values = k_values + index * 64
                             scales = k_scales + index * 4
                         if cutlass.const_expr(self.fp8):
                             _decode_e4m3_chunk(values, chunk, keys)
                         else:
                             _decode_mxfp4_chunk(values, scales, chunk, keys)
-                        if cutlass.const_expr(block > 0):  # noqa: SIM102
+                        if cutlass.const_expr(scaled):  # noqa: SIM102
                             if chunk == 0:
                                 scale = Float32(1.0)
                                 if cutlass.const_expr(self.fp8):
@@ -399,7 +406,7 @@ class MqaLogits:
                                 sScale[tid // 16 + 16 * m] = scale
                     else:
                         keys.fill(0)
-                        if cutlass.const_expr(block > 0):  # noqa: SIM102
+                        if cutlass.const_expr(scaled):  # noqa: SIM102
                             if chunk == 0:
                                 sScale[tid // 16 + 16 * m] = Float32(0.0)
                 cute.copy(store, rK, tKsK)
@@ -440,11 +447,12 @@ class MqaLogits:
                             )
                         key = tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + j
                         if lane < 4 and key < row_lengths[r]:
-                            if cutlass.const_expr(block > 0):
+                            if cutlass.const_expr(scaled):
                                 scale = sScale[key - tile * KEYS]
                                 total = total * scale
-                                if scale == Float32(0.0):
-                                    total = Float32(float("-inf"))
+                                if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                    if scale == Float32(0.0):
+                                        total = Float32(float("-inf"))
                             gOut[r, key] = total
                 cute.arch.barrier()
 
@@ -495,14 +503,20 @@ def _decode_splits_target(device_index: int, group: int) -> int:
 
 
 def _check_query(
-    q_values: torch.Tensor, q_scales: torch.Tensor, weights: torch.Tensor
+    q_values: torch.Tensor, q_scales: torch.Tensor | None, weights: torch.Tensor
 ) -> tuple[int, int]:
     """(rows, heads) of contiguous MXFP4 queries `[rows, heads, 64]` with
-    scales `[rows, heads, 4]` and FP32 weights `[rows, heads]`."""
+    scales `[rows, heads, 4]`, or with `q_scales` `None` of FP8 queries
+    `[rows, heads, 128]`, and FP32 weights `[rows, heads]`."""
     rows, heads = q_values.shape[:2]
-    assert q_values.shape[2:] == (64,) and q_values.dtype == torch.uint8
-    assert q_scales.shape == (rows, heads, 4) and q_scales.dtype == torch.uint8
-    assert q_values.is_contiguous() and q_scales.is_contiguous()
+    assert q_values.is_contiguous()
+    if q_scales is None:
+        assert q_values.shape[2:] == (DIM,) and q_values.element_size() == 1
+        assert heads % 16 == 0 and heads <= MAX_HEADS
+    else:
+        assert q_values.shape[2:] == (64,) and q_values.dtype == torch.uint8
+        assert q_scales.shape == (rows, heads, 4) and q_scales.dtype == torch.uint8
+        assert q_scales.is_contiguous()
     assert weights.shape == (rows, heads) and weights.dtype == torch.float32
     assert weights.is_contiguous()
     return rows, heads
@@ -510,7 +524,7 @@ def _check_query(
 
 def mqa_logits(
     q_values: torch.Tensor,
-    q_scales: torch.Tensor,
+    q_scales: torch.Tensor | None,
     k_values: torch.Tensor,
     k_scales: torch.Tensor,
     weights: torch.Tensor,
@@ -520,9 +534,15 @@ def mqa_logits(
 ) -> torch.Tensor:
     """Ragged logits `[rows, max_len]` (FP32): row `m` scores keys
     `[row_starts[m], row_ends[m])` of `k_values [N, 64]` /
-    `k_scales [N, 4]` (uint8, contiguous)."""
+    `k_scales [N, 4]` (uint8, contiguous). With `q_scales` `None` the
+    queries and keys are FP8 (`k_values [N, 128]`, `k_scales [N, 4]` bytes
+    of FP32 scales), the query scales in `weights`."""
+    fp8 = q_scales is None
     rows, heads = _check_query(q_values, q_scales, weights)
     assert k_values.is_contiguous() and k_scales.is_contiguous()
+    assert k_values.shape[1:] == ((DIM,) if fp8 else (64,))
+    assert k_values.element_size() == 1 and k_scales.element_size() == 1
+    assert k_scales.shape == (k_values.shape[0], 4)
     assert row_starts.dtype == torch.int32 and row_ends.dtype == torch.int32
     out = torch.empty(
         (rows, max(max_len, 1)), dtype=torch.float32, device=q_values.device
@@ -530,9 +550,9 @@ def mqa_logits(
     splits = (max_len + KEYS * TILES_PER_CTA - 1) // (KEYS * TILES_PER_CTA)
     if rows == 0 or splits == 0:
         return out
-    _kernel(q_values.device.index, False, heads)(
+    _kernel(q_values.device.index, False, heads, 0, 1, fp8)(
         Int64(q_values.data_ptr()),
-        Int64(q_scales.data_ptr()),
+        Int64(q_scales.data_ptr() if q_scales is not None else 0),
         _pointer(Float32, weights, 4),
         _pointer(Float32, out, 4),
         Int64(k_values.data_ptr()),
@@ -558,7 +578,7 @@ def mqa_logits(
 
 def paged_mqa_logits(
     q_values: torch.Tensor,
-    q_scales: torch.Tensor,
+    q_scales: torch.Tensor | None,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     lens: torch.Tensor,
@@ -573,11 +593,17 @@ def paged_mqa_logits(
     indexer key cache `k_cache` (`[blocks, block_size, ...]` uint8 pages of
     68-byte keys). Each `group` consecutive rows (tokens of one request:
     equal block tables) share a CTA and the keys it decodes. `splits` (CTAs
-    per group) defaults to about eight CTAs per SM over all groups."""
+    per group) defaults to about eight CTAs per SM over all groups.
+
+    With `q_scales` `None` the queries are FP8 and the cache holds FP8 keys,
+    as in `candidate_mqa_logits`."""
+    fp8 = q_scales is None
     rows, heads = _check_query(q_values, q_scales, weights)
+    record = DIM + 4 if fp8 else 68
     assert lens.dtype == torch.int32 and lens.numel() == rows
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
-    assert k_cache.dtype == torch.uint8 and k_cache.shape[1] * 68 <= k_cache.stride(0)
+    assert k_cache.dtype == torch.uint8
+    assert k_cache.shape[1] * record <= k_cache.stride(0)
     out = torch.empty(
         (rows, (max_len + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
     )[:, :max_len]
@@ -589,9 +615,9 @@ def paged_mqa_logits(
         tiles = (max_len + KEYS - 1) // KEYS
         target = _decode_splits_target(q_values.device.index, group)
         splits = min(tiles, max(1, (target + groups - 1) // groups))
-    _kernel(q_values.device.index, True, heads, 0, group)(
+    _kernel(q_values.device.index, True, heads, 0, group, fp8)(
         Int64(q_values.data_ptr()),
-        Int64(q_scales.data_ptr()),
+        Int64(q_scales.data_ptr() if q_scales is not None else 0),
         _pointer(Float32, weights, 4),
         _pointer(Float32, out, 4),
         Int64(k_cache.data_ptr()),
@@ -646,14 +672,7 @@ def candidate_mqa_logits(
     then their FP32 scales). `splits` (CTAs per row) defaults to about eight
     CTAs per SM over all rows."""
     fp8 = q_scales is None
-    if q_scales is None:
-        rows, heads = q_values.shape[:2]
-        assert q_values.shape[2:] == (DIM,) and q_values.element_size() == 1
-        assert q_values.is_contiguous() and heads % 16 == 0 and heads <= MAX_HEADS
-        assert weights.shape == (rows, heads) and weights.dtype == torch.float32
-        assert weights.is_contiguous()
-    else:
-        rows, heads = _check_query(q_values, q_scales, weights)
+    rows, heads = _check_query(q_values, q_scales, weights)
     record = DIM + 4 if fp8 else 68
     assert lens.dtype == torch.int32 and lens.numel() == rows
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
