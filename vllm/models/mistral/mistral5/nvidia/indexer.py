@@ -30,7 +30,11 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
+from vllm.utils.deep_gemm import (
+    is_deep_gemm_supported,
+    mqa_logits_use_mx_scales,
+    mqa_logits_use_sm80_kernels,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -80,13 +84,39 @@ def _max_prefill_buffer_size(
 
 
 def _padded_indexer_num_heads(num_heads: int) -> int:
-    """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts."""
+    """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts,
+    or on SM8x to the SM80 logits kernel's multiple of 16."""
+    if mqa_logits_use_sm80_kernels():
+        return cdiv(num_heads, 16) * 16
     if not is_deep_gemm_supported():
         return num_heads
     return next(
         (h for h in sorted(_DEEP_GEMM_MQA_LOGITS_NUM_HEADS) if h >= num_heads),
         num_heads,
     )
+
+
+def _soft_fp8() -> bool:
+    """Whether Triton must encode FP8 E4M3 itself (no FP8 below SM89)."""
+    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
+
+
+@triton.jit
+def _e4m3fn_bits(x: tl.tensor) -> tl.tensor:
+    """FP8 E4M3FN bytes of FP32 `x` (|x| <= 448), rounded to nearest even
+    with integer operations, as the SM89+ conversion would."""
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    mag = bits & 0x7FFFFFFF
+    # Normals: round the 23-bit mantissa to 3 bits (a carry bumps the
+    # exponent), then rebias the exponent from 127 to 7.
+    normal = ((mag + 0x7FFFF + ((mag >> 20) & 1)) >> 20) - (120 << 3)
+    # Below 2^-6, multiples of 2^-9: the FP32 add rounds a * 2^9 to an integer
+    # in the low mantissa bits (8 is the smallest normal, 2^-6).
+    scaled = mag.to(tl.float32, bitcast=True) * 512.0 + 8388608.0
+    subnormal = scaled.to(tl.uint32, bitcast=True) & 0x7FFFFF
+    code = tl.where(mag < 0x3C800000, subnormal, normal)
+    return (code | sign).to(tl.uint8)
 
 
 @triton.jit
@@ -129,6 +159,7 @@ def _fused_indexer_q_quant_scale_kernel(
     CLEAR_TOPK: tl.constexpr,
     TOPK_TOKENS: tl.constexpr,
     TOPK_CLEAR_BLOCK_SIZE: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -144,10 +175,13 @@ def _fused_indexer_q_quant_scale_kernel(
         q_scale, quant_scale = _ue8m0_scale_from_amax(
             tl.max(tl.abs(vals)), amax_floor, FP8_MAX
         )
-        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
-            q_fp8_ptr.dtype.element_ty
-        )
-        tl.store(out_base + offsets, quant, mask=mask)
+        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX)
+        if SOFT_FP8:
+            tl.store(out_base + offsets, _e4m3fn_bits(quant), mask=mask)
+        else:
+            tl.store(
+                out_base + offsets, quant.to(q_fp8_ptr.dtype.element_ty), mask=mask
+            )
         weight = tl.load(weights_ptr + token * weights_s0 + head).to(tl.float32)
         tl.store(
             weights_out_ptr + token * weights_out_s0 + head,
@@ -210,13 +244,14 @@ def _mistral5_indexer_q_quant_scale(
         topk_ptr = q
 
     fp8_min, fp8_max = get_fp8_min_max()
+    soft_fp8 = _soft_fp8()
     _fused_indexer_q_quant_scale_kernel[(num_tokens, n_heads_padded)](
         q,
         q.stride(0),
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8,
+        q_fp8.view(torch.uint8) if soft_fp8 else q_fp8,
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -233,6 +268,7 @@ def _mistral5_indexer_q_quant_scale(
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
+        SOFT_FP8=soft_fp8,
         num_warps=1,
     )
     return q_fp8, weights_out
@@ -272,13 +308,17 @@ def _fp8_quant_and_cache_write(
     MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     vals = vals.to(tl.float32)
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX)
+    if SOFT_FP8:
+        k_fp8 = _e4m3fn_bits(k_fp8)
+    else:
+        k_fp8 = k_fp8.to(tl.float8e4b8 if USE_FNUZ else tl.float8e4nv)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -315,6 +355,7 @@ def _fused_indexer_k_norm_cache_kernel(
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SOFT_FP8: tl.constexpr,
 ) -> None:
     tok_idx = tl.program_id(0).to(tl.int64)
     slot_idx = tl.load(
@@ -358,6 +399,7 @@ def _fused_indexer_k_norm_cache_kernel(
         INDEXER_CACHE_MX_SCALE,
         FP8_MAX,
         USE_FNUZ,
+        SOFT_FP8,
     )
 
 
@@ -390,11 +432,13 @@ def _mistral5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
-    cache_fp8_ptr = (
-        indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
-        else indexer_k_cache
-    )
+    soft_fp8 = _soft_fp8()
+    if soft_fp8:
+        cache_fp8_ptr = indexer_k_cache.view(torch.uint8)
+    elif indexer_k_cache.dtype == torch.uint8:
+        cache_fp8_ptr = indexer_k_cache.view(current_platform.fp8_dtype())
+    else:
+        cache_fp8_ptr = indexer_k_cache
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
         torch.int32 if use_mx_scale else torch.float32
     )
@@ -416,6 +460,7 @@ def _mistral5_indexer_k_norm_cache_write(
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
         FP8_MAX=float(get_fp8_min_max()[1]),
         USE_FNUZ=current_platform.is_fp8_fnuz(),
+        SOFT_FP8=soft_fp8,
         num_warps=1,
     )
 

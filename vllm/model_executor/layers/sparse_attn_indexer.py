@@ -68,6 +68,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
+    mqa_logits_use_sm80_kernels,
 )
 from vllm.utils.import_utils import has_cutedsl, mayiuse_deepklox
 from vllm.utils.math_utils import cdiv, round_up
@@ -101,6 +102,15 @@ if current_platform.is_xpu():
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+
+
+def _sm80_mqa_logits():
+    """The SM80 CuTe DSL logits kernels, imported on first use (CuTe DSL)."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+        mqa_logits,
+    )
+
+    return mqa_logits
 
 
 def _assert_cutedsl_dcp_merge_supported(
@@ -684,6 +694,16 @@ def sparse_attn_indexer(
     # the DCP merge read an FP32 copy.
     fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
 
+    # SM8x scores the FP8 cache on the SM80 CuTe DSL kernels (FP32 logits).
+    sm80_logits = mqa_logits_use_sm80_kernels()
+    if sm80_logits:
+        assert not use_fp4_cache and candidate_blocks is None, (
+            "The SM8x indexer scores the FP8 cache without candidate blocks"
+        )
+        assert dcp_world_size == 1 and not use_pcp, (
+            "The SM8x indexer supports no context parallelism"
+        )
+
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
         decode_budget > 0
@@ -1077,6 +1097,18 @@ def sparse_attn_indexer(
                             )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
+                    elif sm80_logits:
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        logits = _sm80_mqa_logits().mqa_logits(
+                            q_slice[rows].contiguous(),
+                            None,
+                            k_quant,
+                            k_scale,
+                            prefill_weights[tokens].contiguous(),
+                            cu_seqlen_ks[rows],
+                            cu_seqlen_ke[rows],
+                            chunk.max_seqlen_k,
+                        )
                     else:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],
@@ -1164,6 +1196,7 @@ def sparse_attn_indexer(
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
+        raw_kv_cache = kv_cache
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
         decode_lens = decode_metadata.decode_lens
         # requires_padding can be computed False for ragged warmup/mixed
@@ -1203,6 +1236,14 @@ def sparse_attn_indexer(
                 padded_q_scale = pack_seq_triton(
                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
                 )
+            elif sm80_logits:
+                # Triton takes no FP8 below SM89: pack the bytes.
+                padded_q_quant_decode_tokens = pack_seq_triton(
+                    q_quant[:num_decode_tokens].view(torch.uint8),
+                    decode_lens,
+                    pad_value=0,
+                ).view(q_quant.dtype)
+                padded_q_scale = None
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -1334,6 +1375,22 @@ def sparse_attn_indexer(
                     decode_metadata.schedule_metadata,
                     decode_width,
                 )
+        elif sm80_logits:
+            # One context length per row: (B, next_n) under native spec
+            # decode, else one row per request.
+            assert seq_lens.numel() == num_padded_tokens
+            logits = _sm80_mqa_logits().paged_mqa_logits(
+                padded_q_quant_cast.reshape(
+                    num_padded_tokens, *padded_q_quant_cast.shape[2:]
+                ),
+                None,
+                raw_kv_cache.view(torch.uint8),
+                weights[:num_padded_tokens].contiguous(),
+                seq_lens.reshape(-1),
+                decode_metadata.block_table,
+                next_n,
+                decode_width,
+            )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
                 padded_q_quant_cast,
@@ -1566,7 +1623,11 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if (
+            current_platform.is_cuda()
+            and not has_deep_gemm()
+            and not mqa_logits_use_sm80_kernels()
+        ):
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
                 "the current vLLM environment."
@@ -1578,10 +1639,12 @@ class SparseAttnIndexer(CustomOp):
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+            # Triton takes no FP8 below SM89: SM8x packs FP8 queries as bytes.
+            byte_pack = use_fp4_cache or mqa_logits_use_sm80_kernels()
+            pack_dtype = torch.uint8 if byte_pack else current_platform.fp8_dtype()
             _PACK_SEQ_TRITON_KERNEL.register_warmup(
                 dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+                pad_value=0 if byte_pack else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
