@@ -1119,7 +1119,10 @@ def test_mistral5_indexer_q_quant_matches_torch_e4m3():
 def test_mistral5_fp8_kv_cache_matches_bf16_attention():
     """The fp8_ds_mla KV path (integer E4M3 below SM89): rows written as
     torch's E4M3 cast with power-of-two scales, gathered back bitwise to BF16,
-    and FP8 attention equal to BF16 attention over the dequantized rows."""
+    and FP8 attention bitwise equal to BF16 attention over the dequantized
+    rows. The FP8 kernel sums q.k as two 128-wide dots and the BF16 kernel as
+    one 256-wide dot, so q and K are integers in [-8, 8], whose dot products
+    are exact in any order; V stays random, which the two order alike."""
     from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
         FP8_ROW_BYTES,
         write_fp8_rows,
@@ -1132,7 +1135,7 @@ def test_mistral5_fp8_kv_cache_matches_bf16_attention():
 
     torch.manual_seed(0)
     blocks, block_size, tokens, heads, topk = 8, 64, 300, 4, 256
-    key = torch.randn(tokens, 256, device="cuda", dtype=torch.bfloat16)
+    key = torch.randint(-8, 9, (tokens, 256), device="cuda").to(torch.bfloat16)
     value = torch.randn(tokens, 256, device="cuda", dtype=torch.bfloat16)
     key[0, :128] = 0.0
     slots = torch.randperm(blocks * block_size, device="cuda")[:tokens]
@@ -1156,9 +1159,9 @@ def test_mistral5_fp8_kv_cache_matches_bf16_attention():
     want_rows = (codes.float() * scales[..., None]).view(tokens, 512)
     assert torch.equal(dequant[slots.int(), 0].float(), want_rows)
 
-    q = torch.randn(5, heads, 256, device="cuda", dtype=torch.bfloat16)
+    q = torch.randint(-8, 9, (5, heads, 256), device="cuda").to(torch.bfloat16)
     indices = slots[torch.randint(0, tokens, (5, 1, topk), device="cuda")].int()
     indices[1, 0, 100:] = -1
     got = triton_sparse_mqa_fp8_fwd(q, kv, indices, 256**-0.5)[0]
     want = triton_sparse_mqa_fwd(q, dequant, indices, 256**-0.5)[0]
-    torch.testing.assert_close(got, want)
+    assert torch.equal(got, want)
