@@ -2237,6 +2237,44 @@ class TestMistralTokenizer:
         assert tools == original_tools
 
     @pytest.mark.parametrize(
+        "turn",
+        [
+            [{"role": "assistant", "content": "A"}],
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "123456789",
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "123456789", "content": "T"},
+            ],
+        ],
+        ids=["assistant", "tool"],
+    )
+    def test_apply_chat_template_system_after_turn_renders_as_user(
+        self, mistral_tokenizer: MistralTokenizer, turn: list[dict[str, Any]]
+    ) -> None:
+        """Clients such as Claude Code send reminders as system messages after
+        tool results, which mistral_common rejects in that position."""
+        prefix = [{"role": "user", "content": "U"}, *turn]
+        tools = [{"type": "function", "function": {"name": "f"}}]
+
+        def render(role: str) -> list[int]:
+            return mistral_tokenizer.apply_chat_template(
+                [*prefix, {"role": role, "content": "R"}],
+                tools=tools,
+                add_generation_prompt=True,
+            )
+
+        assert render("system") == render("user")
+
+    @pytest.mark.parametrize(
         "reasoning_key",
         ["reasoning", "reasoning_content"],
     )
