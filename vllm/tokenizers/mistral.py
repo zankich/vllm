@@ -150,6 +150,19 @@ def _image_pil_parts_to_urls(
     return converted
 
 
+def _system_after_turn_as_user(
+    messages: list["ChatCompletionMessageParam"],
+) -> list["ChatCompletionMessageParam"]:
+    """mistral_common rejects a system message right after an assistant or tool
+    message, so render it as a user turn in place to keep the prompt prefix."""
+    converted = list(messages)
+    for i, message in enumerate(converted[1:], start=1):
+        after_turn = converted[i - 1].get("role") in ("assistant", "tool")
+        if after_turn and message.get("role") == "system":
+            converted[i] = {**message, "role": "user"}  # type: ignore[typeddict-item]
+    return converted
+
+
 def _validate_apply_chat_template_args(
     messages: list["ChatCompletionMessageParam"],
     continue_final_message: bool = False,
@@ -426,6 +439,7 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         for key in _TEMPLATE_ONLY_KWARGS:
             kwargs.pop(key, None)
 
+        messages = _system_after_turn_as_user(messages)
         _validate_apply_chat_template_args(
             messages, continue_final_message, add_generation_prompt
         )
