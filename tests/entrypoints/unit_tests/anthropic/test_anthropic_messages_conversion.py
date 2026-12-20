@@ -1548,6 +1548,10 @@ class TestDetectMergeInlineSystem:
             ("deepseek-ai/DeepSeek-V4-Flash", True),
             # Puts a trailing system message after the generation prompt.
             ("deepseek-ai/DeepSeek-V3.2-Exp", True),
+            # Closes a trailing system turn with no generation prompt after it.
+            ("mistralai/Mistral-Small-3.2-24B-Instruct-2506", False),
+            # Moves inline system text into the last user turn.
+            ("mistralai/Ministral-8B-Instruct-2410", True),
         ],
     )
     def test_probes_non_jinja_renderer(self, model, expected):
