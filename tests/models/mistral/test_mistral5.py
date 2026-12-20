@@ -1074,3 +1074,35 @@ def test_mistral5_mxfp4_experts_backend(
     )
     moe_config = make_dummy_moe_config(activation=MoEActivation.CLAMPED_RELU2_NO_MUL)
     assert select_deepseek_v4_mxfp4_moe_backend(moe_config)[0].value == backend
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="needs an SM80-or-newer CUDA GPU",
+)
+def test_mistral5_indexer_q_quant_matches_torch_e4m3():
+    """The fused indexer Q quant writes the bytes of torch's E4M3 cast (by
+    integer encoding below SM89, where Triton has no FP8), pads heads with
+    zeros and folds each head's UE8M0 scale into its weight."""
+    from vllm.models.mistral.mistral5.nvidia.indexer import (
+        _mistral5_indexer_q_quant_scale,
+    )
+
+    torch.manual_seed(0)
+    tokens, heads, padded, head_dim = 33, 4, 16, 128
+    q = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    q[0, 0, :8] = 0.0
+    q[1, 1] *= 1e-3
+    weights = torch.randn(tokens, heads, device="cuda", dtype=torch.bfloat16)
+    q_fp8, weights_out = _mistral5_indexer_q_quant_scale(
+        q, weights, padded, weights_scale=0.125, amax_floor=1e-10
+    )
+    amax = q.float().abs().amax(-1).clamp_min(1e-10)
+    # Round amax / 448 up to a power of two, as the kernel does on its bits.
+    bits = (amax / 448.0).view(torch.int32)
+    scale = ((bits + 0x7FFFFF) & 0x7F800000).view(torch.float32)
+    want = (q.float() / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert torch.equal(q_fp8[:, :heads].view(torch.uint8), want.view(torch.uint8))
+    assert (q_fp8[:, heads:].view(torch.uint8) == 0).all()
+    assert torch.equal(weights_out[:, :heads], weights.float() * scale * 0.125)
+    assert (weights_out[:, heads:] == 0).all()

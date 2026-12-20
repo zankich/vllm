@@ -705,6 +705,15 @@ def mqa_logits_use_mx_scales() -> bool:
     )
 
 
+def mqa_logits_use_sm80_kernels() -> bool:
+    """Whether the FP8 indexer's MQA logits run on the CuTe DSL SM80 kernels
+    (`deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py`): DeepGEMM
+    has no SM8x kernels, though a vLLM install bundles it."""
+    return current_platform.is_cuda() and current_platform.is_device_capability_family(
+        80
+    )
+
+
 # Four packed UE8M0 bytes encoding 1.0.
 _UNIT_UE8M0_X4 = 0x7F7F7F7F
 # Grown buffers are kept alive: CUDA graphs captured earlier still read them.
