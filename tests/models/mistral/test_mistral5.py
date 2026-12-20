@@ -1055,7 +1055,11 @@ def test_prepare_mistral5_weights_pairs_weights_with_scales():
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 @pytest.mark.parametrize(
     ("capability", "backend"),
-    [((9, 0), "HUMMING"), ((10, 3), "FLASHINFER_CUTEDSL_MXFP4_MXFP8")],
+    [
+        ((8, 6), "MARLIN"),
+        ((9, 0), "HUMMING"),
+        ((10, 3), "FLASHINFER_CUTEDSL_MXFP4_MXFP8"),
+    ],
 )
 def test_mistral5_mxfp4_experts_backend(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int], backend: str
