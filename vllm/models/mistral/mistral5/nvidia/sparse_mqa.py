@@ -225,7 +225,8 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        # SM8x runs the BF16 Triton kernels (FP8 caches need SM89+ Triton).
+        return capability.major in (8, 9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -469,6 +470,15 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 "times the DCP size"
             )
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
+        if (
+            self.is_fp8
+            and current_platform.is_cuda()
+            and not current_platform.has_device_capability(89)
+        ):
+            raise NotImplementedError(
+                "SPARSE_MQA reads an fp8_ds_mla KV cache on SM89+ only; use a "
+                "16-bit KV cache"
+            )
         sm100_kernels = (
             _sm100_sparse_mqa_kernels()
             if current_platform.is_cuda()
