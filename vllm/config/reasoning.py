@@ -6,7 +6,32 @@ from dataclasses import field
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
-from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
+from vllm.utils.mistral import is_mistral_tokenizer
+
+
+def _encode_reasoning_str(
+    tokenizer: TokenizerLike, text: str, markers: tuple[str, ...]
+) -> list[int]:
+    """Encode `text`, mapping reasoning markers to their special token IDs.
+
+    Mistral tokenizers encode a control token's string as literal text, while
+    the prompt and the model use the special token, so the literal IDs would
+    never match.
+    """
+    if is_mistral_tokenizer(tokenizer):
+        vocab = tokenizer.get_vocab()
+        for marker in markers:
+            if marker in vocab and marker in text:
+                before, after = text.split(marker, 1)
+                return [
+                    *_encode_reasoning_str(tokenizer, before, markers),
+                    vocab[marker],
+                    *_encode_reasoning_str(tokenizer, after, markers),
+                ]
+        if not text:
+            return []
+    return tokenizer.encode(text, add_special_tokens=False)
 
 
 @config
@@ -101,14 +126,15 @@ class ReasoningConfig:
             # If we don't have valid strings to tokenize,
             # we can't initialize the token IDs.
             return
-        self._reasoning_start_token_ids = tokenizer.encode(
-            reasoning_start_str, add_special_tokens=False
+        markers = (reasoning_start_str, natural_reasoning_end_str)
+        self._reasoning_start_token_ids = _encode_reasoning_str(
+            tokenizer, reasoning_start_str, markers
         )
-        self._reasoning_end_token_ids = tokenizer.encode(
-            reasoning_end_str, add_special_tokens=False
+        self._reasoning_end_token_ids = _encode_reasoning_str(
+            tokenizer, reasoning_end_str, markers
         )
-        self._natural_reasoning_end_token_ids = tokenizer.encode(
-            natural_reasoning_end_str, add_special_tokens=False
+        self._natural_reasoning_end_token_ids = _encode_reasoning_str(
+            tokenizer, natural_reasoning_end_str, markers
         )
 
         if (
