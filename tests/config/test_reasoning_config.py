@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-
 import pytest
 
 from vllm.config import reasoning
 from vllm.config.reasoning import ReasoningConfig
 from vllm.tokenizers.mistral import MistralTokenizer
 
-MODEL = os.environ.get("TEST_MISTRAL_REASONING_MODEL", "mistralai/Magistral-Small-2509")
+MODEL = "mistralai/Magistral-Small-2509"
 
 
 @pytest.fixture(scope="module")
