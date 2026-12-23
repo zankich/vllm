@@ -661,7 +661,13 @@ def test_bf16_large_head_prefill_below_sm89_keeps_the_tuned_launch():
 @pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
 @pytest.mark.parametrize(
     ("head_size", "queries_per_kv", "num_tokens"),
-    [(256, 128, 64), (512, 64, 64), (512, 64, 1)],
+    [
+        (256, 128, 64),
+        (512, 64, 64),
+        (512, 64, 1),
+        # Too large with Triton's default stages and the default tile.
+        (512, 8, 64),
+    ],
 )
 def test_largest_fp8_launches_compile_and_fit_sm86(
     head_size, queries_per_kv, num_tokens
