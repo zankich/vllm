@@ -493,7 +493,7 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
 
 
 def test_hisparse_staging_capacity_covers_target_and_draft_rows():
-    """Two full forwards must remain staged until the mirror phase resets."""
+    """The buffer has room for two full forwards, though a step stages one."""
     vllm_config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         scheduler_config=SchedulerConfig(

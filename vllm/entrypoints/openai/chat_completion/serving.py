@@ -864,9 +864,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     if include_reasoning_details
                     else None,
                 )
-                # Final usage reuses the same details the first chunk
-                # already stamped onto every continuous usage emission,
-                # so the values are equal by construction.
+                # Reuse the split computed from the first output.
                 _attach_prompt_tokens_details(final_usage, prompt_tokens_details)
 
                 # In streaming, metrics ride on this final usage chunk, which is

@@ -1142,10 +1142,7 @@ async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details(
 @pytest.mark.asyncio
 async def test_streaming_continuous_usage_omits_prompt_tokens_details_when_flag_off():
     """With `enable_prompt_tokens_details` off, continuous usage chunks
-    omit the `prompt_tokens_details` key entirely. Only the final usage
-    chunk is unchanged: it sets the field explicitly and carries it when
-    the details are non-None.
-    """
+    omit the `prompt_tokens_details` key entirely."""
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.enable_prompt_tokens_details = False
 

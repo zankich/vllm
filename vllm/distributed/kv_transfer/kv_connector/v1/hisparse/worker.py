@@ -84,7 +84,11 @@ def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
 
 
 def _max_slot_mapping_staging_rows(vllm_config: VllmConfig, max_num_reqs: int) -> int:
-    """Rows retained while target and draft forwards share one mirror phase."""
+    """Size of the slot-mapping staging buffer, with headroom.
+
+    A step stages one forward, at most `max_num_batched_tokens` rows, and its
+    mappings are resolved before the drafter runs.
+    """
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     return 2 * max_num_batched_tokens + max_num_reqs * (
         vllm_config.num_lookahead_tokens + 1
