@@ -16,9 +16,7 @@ use super::super::{MediaPartSource, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
-use crate::{
-    AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue, Error,
-};
+use crate::{AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -193,10 +191,9 @@ pub(super) fn render_request_with_media_order(
     tokenizer: &dyn Tokenizer,
     controls: &Qwen4Controls,
 ) -> Result<(Vec<u32>, Vec<MediaPartSource>)> {
-    if request.chat_options.continue_final_message() {
-        return Err(Error::UnsupportedContinueFinalMessage { renderer: "qwen4" });
-    }
     let messages = normalize_messages(request);
+    // `ChatRequest::validate` guarantees the final message is the assistant's.
+    let continuing = request.chat_options.continue_final_message();
     let last_user = messages
         .iter()
         .rposition(|item| matches!(item.message, ChatMessage::User { .. }));
@@ -231,7 +228,8 @@ pub(super) fn render_request_with_media_order(
             ChatMessage::Assistant { content } => {
                 let preserve_reasoning = controls.preserve_thinking
                     || last_user.is_none_or(|last_user| normalized_index >= last_user);
-                render_assistant(&mut out, content, preserve_reasoning)?;
+                let close_turn = !(continuing && normalized_index == messages.len() - 1);
+                render_assistant(&mut out, content, preserve_reasoning, close_turn)?;
             }
             ChatMessage::Custom { role, .. } => {
                 return Err(invalid_messages!(
@@ -340,6 +338,7 @@ fn render_assistant(
     out: &mut Qwen4TokenWriter<'_>,
     content: &[AssistantContentBlock],
     preserve_reasoning: bool,
+    close_turn: bool,
 ) -> Result<()> {
     out.control(&format!("{IM_START}assistant\n"))?;
     out.control(THINK_OPEN)?;
@@ -379,8 +378,11 @@ fn render_assistant(
     for call in content.tool_calls() {
         render_tool_call(out, call)?;
     }
-    out.control(IM_END)?;
-    out.control("\n")
+    if close_turn {
+        out.control(IM_END)?;
+        out.control("\n")?;
+    }
+    Ok(())
 }
 
 fn render_tool_call(out: &mut Qwen4TokenWriter<'_>, call: &AssistantToolCall) -> Result<()> {

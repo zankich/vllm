@@ -13,6 +13,8 @@ from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
 
 
 class StubTokenizer:
+    rendered = (7, 8, 9)
+
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.conversations: list[list[dict[str, Any]]] = []
@@ -42,7 +44,7 @@ class StubTokenizer:
         self.calls.append(
             {key: value for key, value in call.items() if value is not None} | kwargs
         )
-        return [7, 8, 9]
+        return list(self.rendered)
 
 
 class PooledStubTokenizer(StubTokenizer, ThreadSafeHFTokenizerMixin):
@@ -162,15 +164,54 @@ def test_apply_chat_template_uses_native_signature_through_pool_wrapper():
     assert kwargs["add_generation_prompt"] is False
 
 
-@pytest.mark.parametrize("key", ["chat_template", "continue_final_message"])
-def test_apply_chat_template_rejects_unsupported_options(key):
+def test_apply_chat_template_rejects_a_jinja_template():
     renderer = _make_renderer(StubTokenizer())
-    values = {
-        "chat_template": "{{ messages }}",
-        "continue_final_message": True,
-    }
-    params = ChatParams(chat_template_kwargs={key: values[key]})
+    params = ChatParams(chat_template_kwargs={"chat_template": "{{ messages }}"})
     with pytest.raises(VLLMValidationError, match="Qwen4"):
+        renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
+
+
+class ClosedTurnStubTokenizer(StubTokenizer):
+    """Ends the render with `<|im_end|>` as 257 and `\n` as 10."""
+
+    rendered = (7, 8, 9, 257, 10)
+
+    def encode(self, text, add_special_tokens=True) -> list[int]:
+        assert text == "<|im_end|>\n" and not add_special_tokens
+        return [257, 10]
+
+
+def test_continue_final_message_leaves_the_assistant_turn_open():
+    tokenizer = ClosedTurnStubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(
+        chat_template_kwargs={
+            "add_generation_prompt": False,
+            "continue_final_message": True,
+        }
+    )
+    conversation = [
+        {"role": "user", "content": "Name a color."},
+        {"role": "assistant", "content": "The color is"},
+    ]
+
+    token_ids = renderer._apply_chat_template(conversation, params)
+
+    assert token_ids == [7, 8, 9]
+    kwargs = tokenizer.calls[-1]
+    assert kwargs["add_generation_prompt"] is False
+    assert "continue_final_message" not in kwargs
+
+
+def test_continue_final_message_requires_a_final_assistant_turn():
+    renderer = _make_renderer(ClosedTurnStubTokenizer())
+    params = ChatParams(
+        chat_template_kwargs={
+            "add_generation_prompt": False,
+            "continue_final_message": True,
+        }
+    )
+    with pytest.raises(VLLMValidationError, match="assistant"):
         renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
 
 
