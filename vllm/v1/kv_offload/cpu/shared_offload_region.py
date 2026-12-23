@@ -10,7 +10,7 @@ import mmap
 import os
 import shutil
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
 from typing import Protocol
 
@@ -161,6 +161,32 @@ def _reglock_orphan_glob() -> str:
     return os.path.join(SHM_PATH, "vllm_offload_*" + _REGLOCK_SUFFIX)
 
 
+@contextlib.contextmanager
+def _sweep_lock() -> Generator[None]:
+    """Run one orphan sweep at a time in SHM_PATH.
+
+    A peer that is reclaiming an orphan frees its last pages when it closes the
+    file, after the name and the file's own lock are gone. Only a lock that
+    outlasts the close lets the next rank measure the free space. It is on the
+    directory, which leaves no file behind and pins no orphan.
+    """
+    fd = None
+    try:
+        fd = os.open(SHM_PATH, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        logger.debug("Could not lock %s; sweeping without it", SHM_PATH, exc_info=True)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            # A child forked meanwhile shares the lock, which close would keep.
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+@_sweep_lock()
 def _reclaim_orphaned_regions() -> None:
     """Remove offload regions left behind by an engine that died hard.
 
@@ -171,6 +197,8 @@ def _reclaim_orphaned_regions() -> None:
 
     The first file is sized last. At zero length it may belong to a creator that
     has not locked it yet, so it is skipped until it is _MIN_ORPHAN_AGE_S old.
+
+    On return the memory of every orphan is free, whichever rank reclaimed it.
 
     Every name matching `vllm_offload_*.mmap` in SHM_PATH is reserved for this
     module, a caller's `mmap_path` included.

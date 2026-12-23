@@ -848,6 +848,8 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
 
 def test_segment_creation_failure_removes_partial_segments(iid, monkeypatch):
     """A failed segment truncate must close its fd and remove every pathname."""
+    # Count only the region's own opens.
+    monkeypatch.setattr(region_module, "_reclaim_orphaned_regions", lambda: None)
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
     real_ftruncate = os.ftruncate
     real_open = os.open
@@ -2455,6 +2457,9 @@ def test_joiner_racing_a_sweep_lands_on_the_live_region_inode(iid, monkeypatch):
             joiner_locking.set()
         fcntl.flock(fd, op)
 
+    # The sweep is another engine's; the joiner's own ran before the orphan died.
+    sweep = region_module._reclaim_orphaned_regions
+    monkeypatch.setattr(region_module, "_reclaim_orphaned_regions", lambda: None)
     monkeypatch.setattr(region_module, "_reglock_matches_path", pause_sweep)
     monkeypatch.setattr(region_module, "fcntl", _fcntl_with_flock(flock))
 
@@ -2477,7 +2482,7 @@ def test_joiner_racing_a_sweep_lands_on_the_live_region_inode(iid, monkeypatch):
         finally:
             joiner_locking.set()
 
-    sweeper = threading.Thread(target=region_module._reclaim_orphaned_regions)
+    sweeper = threading.Thread(target=sweep)
     joiner = threading.Thread(target=join, name="joiner")
     try:
         sweeper.start()
@@ -2665,3 +2670,96 @@ def test_sweep_unlinks_the_first_file_last(iid, monkeypatch):
         monkeypatch.undo()
         for path in [orphan, *segments]:
             _cleanup_file(path)
+
+
+def _sweep_and_pause_child(shm_path, orphan, after_unlink, paused, release) -> None:
+    """Sweep, and stop beside the unlink of the orphan until released."""
+    region_module.SHM_PATH = shm_path
+    real_unlink = os.unlink
+
+    def unlink_and_pause(path, *args, **kwargs):
+        if path == orphan and not after_unlink:
+            paused.set()
+            release.wait(60)
+        real_unlink(path, *args, **kwargs)
+        if path == orphan and after_unlink:
+            paused.set()
+            release.wait(60)
+
+    region_module.os.unlink = unlink_and_pause
+    region_module._reclaim_orphaned_regions()
+
+
+def _sweep_beside_a_peer_child(shm_path, orphan, settled, release, result) -> None:
+    """Sweep, and signal once blocked on a lock or done."""
+    region_module.SHM_PATH = shm_path
+
+    def flock(fd, op):
+        if op in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+            settled.set()
+        fcntl.flock(fd, op)
+
+    region_module.fcntl = _fcntl_with_flock(flock)
+    region_module._reclaim_orphaned_regions()
+    result.put((release.is_set(), os.path.exists(orphan)))
+    settled.set()
+
+
+@pytest.mark.parametrize("after_unlink", [False, True])
+def test_sweep_waits_for_a_peer_that_is_reclaiming(iid, tmp_path, after_unlink):
+    """A rank must not reach its free-space check while a peer still frees an
+    orphan. The pages of the first file go at the peer's close, so a missing
+    name does not mean that the peer is done."""
+    orphan = tmp_path / f"vllm_offload_{iid}.mmap"
+    orphan.write_bytes(bytes(PAGE_SIZE))
+    ctx = get_mp_context()
+    paused, settled, release = ctx.Event(), ctx.Event(), ctx.Event()
+    result = ctx.Queue()
+    winner = ctx.Process(
+        target=_sweep_and_pause_child,
+        args=(str(tmp_path), str(orphan), after_unlink, paused, release),
+    )
+    loser = ctx.Process(
+        target=_sweep_beside_a_peer_child,
+        args=(str(tmp_path), str(orphan), settled, release, result),
+    )
+    try:
+        winner.start()
+        assert paused.wait(60), "the winner never unlinked the orphan"
+        loser.start()
+        assert settled.wait(60), "the loser neither blocked nor returned"
+        release.set()
+        assert result.get(timeout=60) == (True, False)
+    finally:
+        release.set()
+        for process in (winner, loser):
+            if process.pid is not None:
+                process.join(timeout=30)
+                process.kill()
+
+
+def test_sweep_does_not_wait_for_a_live_region(iid):
+    live = _make_region(iid, unlink_owner=False)
+    sweep = threading.Thread(
+        target=region_module._reclaim_orphaned_regions, daemon=True
+    )
+    try:
+        sweep.start()
+        sweep.join(timeout=30)
+        assert not sweep.is_alive(), "the sweep waits for a live region"
+        assert os.path.exists(live.mmap_path)
+    finally:
+        live.cleanup()
+        _cleanup_file(live.mmap_path)
+
+
+def test_constructor_sweeps_before_its_space_check(iid, monkeypatch):
+    orphan = _write_orphan(f"{iid}-orphan")
+    check = MagicMock(side_effect=lambda *a, **kw: seen.append(os.path.exists(orphan)))
+    seen: list[bool] = []
+    monkeypatch.setattr(region_module, "check_shm_free_space", check)
+    try:
+        with _region(iid):
+            assert seen == [False]
+    finally:
+        _cleanup_file(orphan)
