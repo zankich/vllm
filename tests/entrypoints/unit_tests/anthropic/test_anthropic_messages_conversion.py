@@ -201,6 +201,94 @@ class TestImageContentBlocks:
 # ======================================================================
 
 
+class TestAssistantPrefill:
+    """A final assistant turn with text is a prefill the model continues."""
+
+    def test_final_assistant_text_continues_the_turn(self):
+        result = _convert(
+            _make_request(
+                [
+                    {"role": "user", "content": "Reply in JSON."},
+                    {"role": "assistant", "content": "{"},
+                ]
+            )
+        )
+
+        assert result.continue_final_message is True
+        assert result.add_generation_prompt is False
+
+    def test_final_user_turn_starts_a_new_assistant_turn(self):
+        result = _convert(_make_request([{"role": "user", "content": "Hi"}]))
+
+        assert result.continue_final_message is False
+        assert result.add_generation_prompt is True
+
+    def test_final_assistant_tool_call_is_closed_history(self):
+        result = _convert(
+            _make_request(
+                [
+                    {"role": "user", "content": "Weather?"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Checking."},
+                            {
+                                "type": "tool_use",
+                                "id": "call_1",
+                                "name": "weather",
+                                "input": {},
+                            },
+                        ],
+                    },
+                ]
+            )
+        )
+
+        assert result.continue_final_message is False
+        assert result.add_generation_prompt is True
+
+    def test_final_assistant_without_text_starts_a_new_turn(self):
+        result = _convert(
+            _make_request(
+                [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "thinking": "hmm"}],
+                    },
+                ]
+            )
+        )
+
+        assert result.continue_final_message is False
+        assert result.add_generation_prompt is True
+
+    def test_final_assistant_empty_text_starts_a_new_turn(self):
+        result = _convert(
+            _make_request(
+                [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": ""}]},
+                ]
+            )
+        )
+
+        assert result.continue_final_message is False
+        assert result.add_generation_prompt is True
+
+    def test_count_tokens_counts_the_continued_prompt(self):
+        messages = [
+            {"role": "user", "content": "Reply in JSON."},
+            {"role": "assistant", "content": "{"},
+        ]
+        result = _convert(
+            AnthropicCountTokensRequest(model="test-model", messages=messages)
+        )
+
+        assert result.continue_final_message is True
+        assert result.add_generation_prompt is False
+
+
 class TestVllmXargs:
     def test_vllm_xargs_passed_through(self):
         request = _make_request(
