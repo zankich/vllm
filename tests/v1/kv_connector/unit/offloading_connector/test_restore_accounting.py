@@ -3,10 +3,9 @@
 """Restore-accounting instrumentation for the OffloadingConnector.
 
 One log line per offload restore carries the restore-assembly arithmetic,
-plus loud violations when the assembly over-claims or under-covers. The
-byte-verified tiers cannot catch a wrong SET of correctly-hashed blocks;
-these invariants can. These tests pin the summary/violation logic that
-update_state_after_alloc logs per restore.
+plus loud violations when the assembly over-claims or under-covers. These
+tests pin the summary/violation logic that update_state_after_alloc logs per
+restore.
 """
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (

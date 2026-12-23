@@ -203,9 +203,9 @@ def restore_accounting_summary(
     """Restore-assembly arithmetic for one offload restore.
 
     One log line per restore carrying the assembly numbers, plus loud
-    violations when the assembly over-claims or under-covers: the
-    byte-faithful tiers cannot catch a wrong SET of correctly-hashed
-    blocks, but these invariants can. The boundary bound is the
+    violations when the assembly over-claims or under-covers. They compare
+    extents, not keys, and the capacity is summed over the non-window
+    groups, so one group can fall short unseen. The boundary bound is the
     request's total token length, not the prompt: a recompute-preempted
     request keeps its sampled output tokens, so a restore may
     legitimately cover tokens past the prompt boundary.

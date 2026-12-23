@@ -2693,6 +2693,38 @@ def test_waiting_plan_is_committed_again_without_lookups(tmp_path):
 
 
 @pytest.mark.cpu_test
+def test_reset_between_commit_and_load_fails_the_load(tmp_path):
+    """A reset drops a committed plan with its chunks: the load fails as a whole,
+    and the same chunks stored again carry no pin of that plan."""
+    env = _make_tiering_env(tmp_path)
+    scheduler, manager, request = env.scheduler, env.manager, env.request
+    keys, positions, trigger = env.keys, [16, 32, 48], StoreTrigger.ON_COMPUTE
+    try:
+        manager.complete_store(keys, positions, env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
+        assert not any(env.primary.is_evictable(key) for key in keys)
+        scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        scheduler.reset_cache()
+
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(([KVCacheBlock(i) for i in (1, 2, 3)],)),
+            num_external_tokens=48,
+        )
+        meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert meta.failed_loads == {request.request_id}
+        assert meta.load_jobs == {}
+
+        assert manager.prepare_store(keys, positions, env.producer, trigger=trigger)
+        manager.complete_store(keys, positions, env.producer, trigger=trigger)
+        assert all(env.primary.is_evictable(key) for key in keys)
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_plan_readable_after_waiting_picks_up_a_longer_hit(tmp_path):
     """Chunks stored while a plan waits extend the hit it reports."""
     env = _make_tiering_env(tmp_path)
