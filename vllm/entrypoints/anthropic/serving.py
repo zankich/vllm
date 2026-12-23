@@ -964,6 +964,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             content=[],
             model=generator.model,
             usage=_build_anthropic_usage(generator.usage),
+            metrics=generator.metrics,
             kv_transfer_params=generator.kv_transfer_params,
             ec_transfer_params=generator.ec_transfer_params,
         )
@@ -1175,6 +1176,11 @@ class AnthropicServingMessages(OpenAIServingChat):
                         delta=stop_delta,
                         usage=_build_anthropic_usage(origin_chunk.usage),
                     )
+                    # Serialized with exclude_unset=True, so metrics is
+                    # only set when populated: a null value would
+                    # otherwise land on every message_delta wire frame.
+                    if origin_chunk.metrics is not None:
+                        chunk.metrics = origin_chunk.metrics
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield wrap_data_with_event(data, "message_delta")
                     continue

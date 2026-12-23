@@ -119,6 +119,15 @@ def _make_completion_tokens_details(
     return CompletionTokenUsageInfo(reasoning_tokens=reasoning_tokens)
 
 
+def _attach_prompt_tokens_details(
+    usage: UsageInfo,
+    prompt_tokens_details: PromptTokenUsageInfo | None,
+) -> None:
+    """Stamp the request-constant prompt split onto a usage-carrying chunk."""
+    if prompt_tokens_details is not None:
+        usage.prompt_tokens_details = prompt_tokens_details
+
+
 class OpenAIServingChat(GenerateBaseServing):
     def __init__(
         self,
@@ -495,6 +504,7 @@ class OpenAIServingChat(GenerateBaseServing):
         num_prompt_tokens = 0
         num_cached_tokens = None
         num_cache_creation_tokens = None
+        prompt_tokens_details: PromptTokenUsageInfo | None = None
 
         previous_texts = [""] * num_choices
         first_content_token_ts: float | None = None
@@ -543,6 +553,14 @@ class OpenAIServingChat(GenerateBaseServing):
                 if first_iteration:
                     num_cached_tokens = res.num_cached_tokens
                     num_cache_creation_tokens = res.num_cache_creation_tokens
+                    # Cache details are constant for the request; compute
+                    # once so every usage-carrying chunk carries them.
+                    prompt_tokens_details = _make_prompt_tokens_details(
+                        self.enable_prompt_tokens_details,
+                        num_cached_tokens,
+                        num_cache_creation_tokens,
+                        mm_token_counts,
+                    )
                     # Send first response for each request.n (index) with
                     # the role
                     role = self.online_renderer.get_chat_response_role(
@@ -591,14 +609,9 @@ class OpenAIServingChat(GenerateBaseServing):
                                     if include_reasoning_details
                                     else None
                                 ),
-                                # Known from the first output, so the first
-                                # chunk's prompt split matches the final one.
-                                prompt_tokens_details=_make_prompt_tokens_details(
-                                    self.enable_prompt_tokens_details,
-                                    num_cached_tokens,
-                                    num_cache_creation_tokens,
-                                    mm_token_counts,
-                                ),
+                            )
+                            _attach_prompt_tokens_details(
+                                chunk.usage, prompt_tokens_details
                             )
 
                         yield chunk
@@ -632,6 +645,9 @@ class OpenAIServingChat(GenerateBaseServing):
                                             if include_reasoning_details
                                             else None
                                         ),
+                                    )
+                                    _attach_prompt_tokens_details(
+                                        chunk.usage, prompt_tokens_details
                                     )
 
                                 yield chunk
@@ -820,6 +836,9 @@ class OpenAIServingChat(GenerateBaseServing):
                                 else None
                             ),
                         )
+                        _attach_prompt_tokens_details(
+                            chunk.usage, prompt_tokens_details
+                        )
 
                     yield chunk
 
@@ -845,12 +864,10 @@ class OpenAIServingChat(GenerateBaseServing):
                     if include_reasoning_details
                     else None,
                 )
-                final_usage.prompt_tokens_details = _make_prompt_tokens_details(
-                    self.enable_prompt_tokens_details,
-                    num_cached_tokens,
-                    num_cache_creation_tokens,
-                    mm_token_counts,
-                )
+                # Final usage reuses the same details the first chunk
+                # already stamped onto every continuous usage emission,
+                # so the values are equal by construction.
+                _attach_prompt_tokens_details(final_usage, prompt_tokens_details)
 
                 # In streaming, metrics ride on this final usage chunk, which is
                 # only emitted when usage reporting is enabled (i.e.
