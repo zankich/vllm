@@ -178,6 +178,10 @@ fn assistant_text_trims_only_nonempty_outer_parts() {
 fn continue_final_message_leaves_the_assistant_turn_open() {
     let mut request = crate::ChatRequest {
         messages: vec![
+            ChatMessage::user("Name a shape."),
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
+                text: "A circle.".to_string(),
+            }]),
             ChatMessage::user("Name a color."),
             ChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "The color is".to_string(),
@@ -192,6 +196,8 @@ fn continue_final_message_leaves_the_assistant_turn_open() {
     assert_eq!(
         tokenizer.decode(&token_ids, false).unwrap(),
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>user\nName a shape.<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>A circle.<|im_end|>\n\
          <|im_start|>user\nName a color.<|im_end|>\n\
          <|im_start|>assistant\n<think></think>The color is"
     );

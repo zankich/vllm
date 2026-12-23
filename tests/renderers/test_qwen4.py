@@ -181,15 +181,11 @@ class ClosedTurnStubTokenizer(StubTokenizer):
         return [257, 10]
 
 
-def test_continue_final_message_leaves_the_assistant_turn_open():
+@pytest.mark.parametrize("extra", [{}, {"add_generation_prompt": False}])
+def test_continue_final_message_leaves_the_assistant_turn_open(extra):
     tokenizer = ClosedTurnStubTokenizer()
     renderer = _make_renderer(tokenizer)
-    params = ChatParams(
-        chat_template_kwargs={
-            "add_generation_prompt": False,
-            "continue_final_message": True,
-        }
-    )
+    params = ChatParams(chat_template_kwargs={"continue_final_message": True} | extra)
     conversation = [
         {"role": "user", "content": "Name a color."},
         {"role": "assistant", "content": "The color is"},

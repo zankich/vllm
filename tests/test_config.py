@@ -3725,9 +3725,11 @@ def test_draft_vllm_config_keeps_target_cumem_allocator(
     KV connector guard rejects expandable_segments without the cumem allocator."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_cumem_allocator_available", lambda: True)
+    monkeypatch.setattr(current_platform, "is_sleep_mode_available", lambda: True)
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
     target_model_config.enable_cumem_allocator = True
+    target_model_config.enable_sleep_mode = True
     draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
     speculative_config = SpeculativeConfig(
         method="eagle3",
@@ -3747,6 +3749,7 @@ def test_draft_vllm_config_keeps_target_cumem_allocator(
 
     draft = replace(vllm_config, model_config=speculative_config.draft_model_config)
     assert draft.model_config.enable_cumem_allocator
+    assert draft.model_config.enable_sleep_mode
 
 
 @pytest.mark.skip_global_cleanup

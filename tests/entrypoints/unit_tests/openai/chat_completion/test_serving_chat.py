@@ -1047,7 +1047,10 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
 
 
 @pytest.mark.asyncio
-async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details():
+@pytest.mark.parametrize("echo", [False, True])
+async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details(
+    echo: bool,
+):
     """Every continuous usage chunk must carry the same
     `prompt_tokens_details` as the final chunk so downstream layers
     (notably the Anthropic converter's `message_start` event) see a
@@ -1102,6 +1105,7 @@ async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details():
             messages=[{"role": "user", "content": "Test prompt"}],
             max_tokens=10,
             stream=True,
+            echo=echo,
             stream_options={
                 "include_usage": True,
                 "continuous_usage_stats": True,
@@ -1110,7 +1114,7 @@ async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details():
         _stream_request_outputs(first, final),
         "chatcmpl-test-id",
         "test-model",
-        conversation=[{"role": "user", "content": "Test"}],
+        conversation=[{"role": "assistant", "content": "Echoed"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
     ):
@@ -1120,6 +1124,8 @@ async def test_streaming_continuous_usage_chunks_carry_prompt_tokens_details():
 
     usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
     assert len(usage_chunks) >= 2  # at least first and final
+    deltas = [c["delta"].get("content") for u in usage_chunks for c in u["choices"]]
+    assert ("Echoed" in deltas) == echo
 
     expected_cached = 80
     expected_created = 10
