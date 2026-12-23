@@ -29,6 +29,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
     get_bool_option,
+    OffloadingRowGroup,
+    OffloadingRowLayout,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
@@ -40,6 +42,10 @@ if TYPE_CHECKING:
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
     {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
 )
+
+# Each block of a chunk is whole and holds its group's layer pages from byte 0;
+# blocks lie at the width of the stage's largest offloaded group.
+_HISPARSE_ROW_FORMAT = "hisparse-whole-blocks-v1"
 
 
 def validate_extra_config(config: OffloadingConfig) -> None:
@@ -212,6 +218,7 @@ def build_offloading_config(
 
     canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
     worker_kv_bytes_per_block = 0
+    row_layout = None
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
     if (
         kv_cache_config.hisparse_host_num_blocks is None
@@ -231,14 +238,34 @@ def build_offloading_config(
             # HiSparse device groups overlay one pool block and a chunk holds one
             # group's blocks: size the row by the largest group's share of any
             # stage, so the scheduler and every worker agree.
+            stages = [
+                [(group_id, stage_groups[group_id]) for group_id, _ in selected_groups]
+                for stage_groups in (
+                    [
+                        kv_cache_config.stage_groups(stage.layers)
+                        for stage in kv_cache_config.pipeline_stages
+                    ]
+                    or [kv_cache_config.kv_cache_groups]
+                )
+            ]
             worker_kv_bytes_per_block = max(
-                (
-                    stage_groups[group_id].page_size_bytes
-                    for stage in kv_cache_config.pipeline_stages
-                    for stage_groups in [kv_cache_config.stage_groups(stage.layers)]
-                    for group_id, _ in selected_groups
+                group.page_size_bytes for stage in stages for _, group in stage
+            )
+            row_layout = OffloadingRowLayout(
+                format=_HISPARSE_ROW_FORMAT,
+                stages=tuple(
+                    tuple(
+                        OffloadingRowGroup(
+                            group_id,
+                            tuple(
+                                (name, spec.page_size_bytes)
+                                for name, spec in group.kv_cache_specs.items()
+                            ),
+                        )
+                        for group_id, group in stage
+                    )
+                    for stage in stages
                 ),
-                default=max(group.page_size_bytes for _, group in selected_groups),
             )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
@@ -400,5 +427,6 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        row_layout=row_layout,
         default_num_blocks=default_num_blocks,
     )
