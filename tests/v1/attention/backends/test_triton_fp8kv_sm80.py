@@ -8,7 +8,7 @@ in triton on SM80+), quantized in torch with round-to-nearest-even by the
 cache-store wrapper, and dequantized in-kernel at decode time. These tests
 pin that behavior: the store-path dtype gate, the e5m2 flavor selection,
 the RNE quantization helper, the backend gate, the query-quant exclusion,
-the calibrated-scheme relaxation, and the SM80/86 shared-memory staging
+the calibrated-scheme relaxation, and the SM86 shared-memory staging
 for large-head prefill tiles.
 """
 
@@ -618,7 +618,7 @@ def test_store_and_attend_e5m2_end_to_end(head_size):
     """Store bf16 KV through the cache-store wrapper into a uint8 cache on a
     sub-SM89 GPU, read it back through unified_attention, and match a
     reference computed from the stored e5m2 bytes. The head-512 leg also
-    guards the SM80/86 shared-memory stage cap: without it the prefill
+    guards the SM86 shared-memory stage cap: without it the prefill
     launch dies with out-of-resource shared memory."""
     from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
         triton_reshape_and_cache_flash,

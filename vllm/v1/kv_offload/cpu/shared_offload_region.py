@@ -129,8 +129,6 @@ def _fd_matches_path(fd: int, path: str) -> bool:
     later, so its holder must neither rely on it nor unlink the path.
     """
     st = os.fstat(fd)
-    if st.st_nlink == 0:
-        return False
     try:
         path_st = os.stat(path)
     except FileNotFoundError:
@@ -203,6 +201,13 @@ def _sweep_lock() -> Generator[None]:
                         SHM_PATH,
                     )
                 elif time.monotonic() > deadline:
+                    logger.warning(
+                        "The lock on %s is still held after %.0f s; the orphan sweep "
+                        "goes ahead without it, and the free-space check may still "
+                        "count an orphan",
+                        SHM_PATH,
+                        _SWEEP_LOCK_TIMEOUT_S,
+                    )
                     raise
             time.sleep(0.01)
     except OSError:

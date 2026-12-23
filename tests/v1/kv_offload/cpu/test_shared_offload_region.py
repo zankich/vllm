@@ -2209,6 +2209,13 @@ def test_custom_path_joins_through_a_symlink(iid, region_dir):
             assert os.path.samestat(os.fstat(joiner.fd), os.fstat(region.fd))
 
 
+def test_fd_matches_a_path_to_an_unlinked_file():
+    """A caller's path under /proc names a file without links; calling that a
+    mismatch would open it again forever."""
+    with os.fdopen(os.memfd_create("region"), "r+b") as f:
+        assert region_module._fd_matches_path(f.fileno(), f"/proc/self/fd/{f.fileno()}")
+
+
 def test_orphan_sweep_follows_shm_path(iid, tmp_path, monkeypatch):
     """The orphan sweep reads SHM_PATH at call time, not a fixed directory."""
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
@@ -2797,6 +2804,7 @@ def test_sweep_goes_ahead_when_its_lock_stays_held(
         os.close(holder)
     assert not orphan.exists()
     assert caplog_vllm.text.count(f"for the lock on {tmp_path}") == 1
+    assert caplog_vllm.text.count("goes ahead without it") == 1
 
 
 def test_sweep_drops_its_probe_lock_when_a_forked_child_holds_the_fd(iid, monkeypatch):

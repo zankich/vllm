@@ -2703,7 +2703,7 @@ def test_reset_between_commit_and_load_fails_the_load(tmp_path):
         manager.complete_store(keys, positions, env.producer, trigger=trigger)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
         assert not any(env.primary.is_evictable(key) for key in keys)
-        scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        scheduler._release_step()
         scheduler.reset_cache()
 
         scheduler.update_state_after_alloc(
