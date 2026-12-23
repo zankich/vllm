@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -3901,11 +3902,14 @@ def test_integrity_silent_without_memoryview():
     assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
 
 
-def test_checksum_pool_exists_only_while_armed():
-    """Only an armed manager owns hashing threads, and shutdown, which may
-    run more than once, stops them."""
+def test_checksum_pool_exists_only_while_armed(caplog_vllm):
+    """Only an armed manager owns hashing threads and says so in the log, and
+    shutdown, which may run more than once, stops them."""
+    caplog_vllm.set_level(logging.INFO)
     assert make_cpu_manager(num_chunks=2)._checksum_pool is None
+    assert "slot checksums are on" not in caplog_vllm.text
     manager, _, _ = make_armed_integrity_manager(num_chunks=2)
+    assert "slot checksums are on" in caplog_vllm.text
     pool = manager._checksum_pool
     assert pool is not None
     manager.shutdown()

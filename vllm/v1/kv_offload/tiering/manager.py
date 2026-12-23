@@ -1762,10 +1762,11 @@ class TieringOffloadingManager(OffloadingManager):
             tier = self.secondary_tiers[tier_idx]
             if not self._should_store_to_tier(tier, len(ready_keys)):
                 continue
+            # The claim holds nothing for a key that failed its checksum since
+            # the lookup above.
             claim = self._claim(
                 ready_keys, positions, req_context, tier_idx, promote=False
             )
-            assert not claim.pending_keys and not claim.missing_keys
             if claim.job is not None:
                 tier.submit_store(claim.job)
 
@@ -1844,10 +1845,12 @@ class TieringOffloadingManager(OffloadingManager):
                     continue
                 if position_of is None:
                     position_of = key_positions(keys, positions)
+                # The claim holds nothing for a key that failed its checksum
+                # since it was stored: missing, or pending if a promotion of it
+                # is in flight.
                 claim = self._claim(
                     stored, position_of, req_context, tier_idx, promote=False
                 )
-                assert not claim.pending_keys and not claim.missing_keys
                 if claim.job is not None:
                     tier.submit_store(claim.job)
 
