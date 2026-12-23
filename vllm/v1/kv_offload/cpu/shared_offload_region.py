@@ -62,6 +62,16 @@ _REGLOCK_SUFFIX = ".reglock"
 # A zero-length region file or a registration lock file younger than this may
 # belong to an engine that is starting.
 _MIN_ORPHAN_AGE_S = 90
+# tmpfs frees several GiB/s, so this covers an orphan of a few hundred GiB. Any
+# local user can hold the lock, so the wait must end.
+_SWEEP_LOCK_TIMEOUT_S = 60.0
+
+
+def _unlock_and_close(fd: int) -> None:
+    # A child forked meanwhile shares the lock, which close alone would keep.
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
 
 
 def _hold_shared_lock(fd: int, path: str) -> bool:
@@ -79,24 +89,28 @@ def _hold_shared_lock(fd: int, path: str) -> bool:
     except OSError:
         logger.debug("Could not flock %s; orphan reclaim disabled for it", path)
         return True
-    return _reglock_matches_path(fd, path)
+    return _fd_matches_path(fd, path)
 
 
-def _open_region_file(path: str) -> tuple[int, bool]:
+def _open_region_file(path: str, *, follow_symlink: bool) -> tuple[int, bool]:
     """Create or join the region's first file, holding its liveness lock.
 
     Returns the fd and whether this call created the file. A file that a sweep
     reclaimed between the open and the lock is dropped and the path opened
-    again, so every rank ends on the inode the path names.
+    again, so every rank ends on the inode the path names. A symlink is followed
+    only on request, and one that dangles raises.
     """
+    join_flags = os.O_RDWR | (0 if follow_symlink else os.O_NOFOLLOW)
     while True:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             created = True
         except FileExistsError:
             try:
-                fd = os.open(path, os.O_RDWR)
+                fd = os.open(path, join_flags)
             except FileNotFoundError:
+                if os.path.islink(path):
+                    raise
                 continue
             created = False
         try:
@@ -108,7 +122,7 @@ def _open_region_file(path: str) -> tuple[int, bool]:
         os.close(fd)
 
 
-def _reglock_matches_path(fd: int, path: str) -> bool:
+def _fd_matches_path(fd: int, path: str) -> bool:
     """Whether the locked fd is still the file the path names.
 
     A lock on an unlinked or replaced file excludes nobody who opens the path
@@ -142,7 +156,7 @@ def _remove_reglock(path: str) -> bool:
         return False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not _reglock_matches_path(fd, path):
+        if not _fd_matches_path(fd, path):
             return False
         os.unlink(path)
         return True
@@ -150,7 +164,7 @@ def _remove_reglock(path: str) -> bool:
         logger.debug("Left reglock %s in place", path, exc_info=True)
         return False
     finally:
-        os.close(fd)
+        _unlock_and_close(fd)
 
 
 def _mmap_orphan_glob() -> str:
@@ -168,22 +182,36 @@ def _sweep_lock() -> Generator[None]:
     A peer that is reclaiming an orphan frees its last pages when it closes the
     file, after the name and the file's own lock are gone. Only a lock that
     outlasts the close lets the next rank measure the free space. It is on the
-    directory, which leaves no file behind and pins no orphan.
+    directory, which leaves no file behind and pins no orphan. The sweep does
+    not need it to spare live regions, so it goes ahead when the wait runs out.
     """
     fd = None
     try:
         fd = os.open(SHM_PATH, os.O_RDONLY | os.O_DIRECTORY)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if deadline is None:
+                    deadline = time.monotonic() + _SWEEP_LOCK_TIMEOUT_S
+                    logger.info(
+                        "Waiting up to %.0f s for the lock on %s, held by another "
+                        "process",
+                        _SWEEP_LOCK_TIMEOUT_S,
+                        SHM_PATH,
+                    )
+                elif time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
     except OSError:
         logger.debug("Could not lock %s; sweeping without it", SHM_PATH, exc_info=True)
     try:
         yield
     finally:
         if fd is not None:
-            # A child forked meanwhile shares the lock, which close would keep.
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            _unlock_and_close(fd)
 
 
 @_sweep_lock()
@@ -198,7 +226,8 @@ def _reclaim_orphaned_regions() -> None:
     The first file is sized last. At zero length it may belong to a creator that
     has not locked it yet, so it is skipped until it is _MIN_ORPHAN_AGE_S old.
 
-    On return the memory of every orphan is free, whichever rank reclaimed it.
+    On return the memory of every orphan is free, whichever rank reclaimed it,
+    unless the sweep ran without the directory lock.
 
     Every name matching `vllm_offload_*.mmap` in SHM_PATH is reserved for this
     module, a caller's `mmap_path` included.
@@ -208,7 +237,7 @@ def _reclaim_orphaned_regions() -> None:
         try:
             # SHM_PATH is world-writable: do not follow a planted symlink.
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
-            with os.fdopen(fd, "r+b"):
+            try:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
@@ -216,13 +245,15 @@ def _reclaim_orphaned_regions() -> None:
                 st = os.fstat(fd)
                 if st.st_size == 0 and now - st.st_mtime < _MIN_ORPHAN_AGE_S:
                     continue
-                if not _reglock_matches_path(fd, path):
+                if not _fd_matches_path(fd, path):
                     continue
                 # The first file goes last: while it exists and is locked, no new
                 # engine can take the name and create segments under it.
                 for segment in glob.glob(glob.escape(path) + ".[0-9]*"):
                     os.unlink(segment)
                 os.unlink(path)
+            finally:
+                _unlock_and_close(fd)
             _remove_reglock(path + _REGLOCK_SUFFIX)
         except OSError:
             logger.debug("Skipped reclaiming %s", path, exc_info=True)
@@ -442,7 +473,9 @@ class SharedOffloadRegion:
         # Before the space check, which a dead engine's region counts against.
         _reclaim_orphaned_regions()
         try:
-            self.fd, created_path = _open_region_file(self.mmap_path)
+            self.fd, created_path = _open_region_file(
+                self.mmap_path, follow_symlink=bool(mmap_path)
+            )
             if not created_path:
                 # Joiner path — another worker won O_EXCL. Wait for the file to
                 # reach expected size.

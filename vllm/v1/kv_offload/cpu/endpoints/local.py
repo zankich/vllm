@@ -25,7 +25,7 @@ from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     _REGLOCK_SUFFIX,
     SharedOffloadRegion,
-    _reglock_matches_path,
+    _fd_matches_path,
 )
 
 logger = init_logger(__name__)
@@ -71,7 +71,7 @@ def _open_and_lock_reglock(reglock_path: str) -> int:
         fd = os.open(reglock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            if _reglock_matches_path(fd, reglock_path):
+            if _fd_matches_path(fd, reglock_path):
                 return fd
         except BaseException:
             os.close(fd)

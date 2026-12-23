@@ -8,6 +8,7 @@ import errno
 import fcntl
 import mmap
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -2175,6 +2176,39 @@ def test_symlink_in_shm_is_not_followed(iid, tmp_path):
         _cleanup_file(link)
 
 
+@pytest.mark.parametrize("custom_path", [False, True])
+def test_dangling_symlink_at_the_region_path_raises(
+    iid, tmp_path, monkeypatch, custom_path
+):
+    """O_EXCL sees the name and a plain open does not, so a retry never ends."""
+    link = f"/dev/shm/vllm_offload_{iid}.mmap"
+    os.symlink(tmp_path / "missing", link)
+    real_open, opens = os.open, []
+
+    def bounded_open(path, *args, **kwargs):
+        opens.append(path)
+        assert opens.count(link) < 10, "the open spins on the symlink"
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(region_module.os, "open", bounded_open)
+    try:
+        with pytest.raises(OSError) as error:
+            _make_region(iid, mmap_path=link if custom_path else None)
+        expected = errno.ENOENT if custom_path else errno.ELOOP
+        assert error.value.errno == expected
+        assert os.path.islink(link)
+    finally:
+        _cleanup_file(link)
+
+
+def test_custom_path_joins_through_a_symlink(iid, region_dir):
+    path, link = f"{region_dir}/region.mmap", f"{region_dir}/link.mmap"
+    with _region(iid, mmap_path=path) as region:
+        os.symlink(path, link)
+        with _region(iid, mmap_path=link) as joiner:
+            assert os.path.samestat(os.fstat(joiner.fd), os.fstat(region.fd))
+
+
 def test_orphan_sweep_follows_shm_path(iid, tmp_path, monkeypatch):
     """The orphan sweep reads SHM_PATH at call time, not a fixed directory."""
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
@@ -2444,7 +2478,7 @@ def test_joiner_racing_a_sweep_lands_on_the_live_region_inode(iid, monkeypatch):
     os.close(fd)
 
     sweep_locked, joiner_locking = threading.Event(), threading.Event()
-    real_matches = region_module._reglock_matches_path
+    real_matches = region_module._fd_matches_path
 
     def pause_sweep(fd, p):
         if p == path and not sweep_locked.is_set():
@@ -2460,7 +2494,7 @@ def test_joiner_racing_a_sweep_lands_on_the_live_region_inode(iid, monkeypatch):
     # The sweep is another engine's; the joiner's own ran before the orphan died.
     sweep = region_module._reclaim_orphaned_regions
     monkeypatch.setattr(region_module, "_reclaim_orphaned_regions", lambda: None)
-    monkeypatch.setattr(region_module, "_reglock_matches_path", pause_sweep)
+    monkeypatch.setattr(region_module, "_fd_matches_path", pause_sweep)
     monkeypatch.setattr(region_module, "fcntl", _fcntl_with_flock(flock))
 
     regions: list[SharedOffloadRegion] = []
@@ -2691,12 +2725,16 @@ def _sweep_and_pause_child(shm_path, orphan, after_unlink, paused, release) -> N
 
 
 def _sweep_beside_a_peer_child(shm_path, orphan, settled, release, result) -> None:
-    """Sweep, and signal once blocked on a lock or done."""
+    """Sweep, and signal once waiting for the sweep lock or done."""
     region_module.SHM_PATH = shm_path
+    attempts = 0
 
     def flock(fd, op):
-        if op in (fcntl.LOCK_EX, fcntl.LOCK_SH):
-            settled.set()
+        nonlocal attempts
+        if op != fcntl.LOCK_UN and stat.S_ISDIR(os.fstat(fd).st_mode):
+            attempts += 1
+            if attempts == 2:
+                settled.set()
         fcntl.flock(fd, op)
 
     region_module.fcntl = _fcntl_with_flock(flock)
@@ -2736,6 +2774,51 @@ def test_sweep_waits_for_a_peer_that_is_reclaiming(iid, tmp_path, after_unlink):
             if process.pid is not None:
                 process.join(timeout=30)
                 process.kill()
+
+
+def test_sweep_goes_ahead_when_its_lock_stays_held(
+    iid, tmp_path, monkeypatch, caplog_vllm
+):
+    """Any local user can lock the directory, which must not hang a start."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(region_module, "_SWEEP_LOCK_TIMEOUT_S", 0.1)
+    orphan = tmp_path / f"vllm_offload_{iid}.mmap"
+    orphan.write_bytes(bytes(PAGE_SIZE))
+    sweep = threading.Thread(
+        target=region_module._reclaim_orphaned_regions, daemon=True
+    )
+    holder = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        sweep.start()
+        sweep.join(timeout=30)
+        assert not sweep.is_alive(), "the wait for the sweep lock has no limit"
+    finally:
+        os.close(holder)
+    assert not orphan.exists()
+    assert caplog_vllm.text.count(f"for the lock on {tmp_path}") == 1
+
+
+def test_sweep_drops_its_probe_lock_when_a_forked_child_holds_the_fd(iid, monkeypatch):
+    """A creator would otherwise wait for its own file until the child exits."""
+    path = _write_orphan(f"{iid}-starting", size=0)
+    real_open, inherited = os.open, []
+
+    def open_and_inherit(p, *args, **kwargs):
+        fd = real_open(p, *args, **kwargs)
+        if p == path:
+            inherited.append(os.dup(fd))
+        return fd
+
+    monkeypatch.setattr(region_module.os, "open", open_and_inherit)
+    try:
+        region_module._reclaim_orphaned_regions()
+        assert len(inherited) == 1
+        assert _exclusive_probe_succeeds(path)
+    finally:
+        for fd in inherited:
+            os.close(fd)
+        _cleanup_file(path)
 
 
 def test_sweep_does_not_wait_for_a_live_region(iid):
