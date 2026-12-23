@@ -3996,3 +3996,29 @@ def test_removed_chunks_drop_their_checksum_records():
 
     manager.reset_cache()
     assert manager.verify_stored_slot(to_key(2), b"payload") is None
+
+
+def test_lookup_after_request_finished_retains_no_state(caplog_vllm):
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=2)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+    ctx = make_req_context(req_id="finished")
+    manager.on_new_request(ctx)
+    manager.on_request_finished(ctx)
+
+    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+
+    assert "finished" not in manager._request_accesses
+    assert not [r for r in caplog_vllm.records if "after it finished" in r.message]
+
+
+def test_lookup_after_request_finished_rejects_corrupt_slot():
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=1)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+    ctx = make_req_context(req_id="finished")
+    manager.on_new_request(ctx)
+    manager.on_request_finished(ctx)
+    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+
+    tamper_slot(0)
+
+    assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
