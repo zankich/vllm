@@ -10,7 +10,7 @@ Each upstream release gets a new fork branch `vX.Y.Zz`, cut from the release tag
 Read the reference for the stage you are in. Each ends with a gate list and one-line worked examples.
 
 | Stage | Reference | Output |
-|---|---|---|
+| --- | --- | --- |
 | 1. Cut and map | `references/cut-and-map.md` | Worktree at the release tag, drift map, one disposition per fork commit |
 | 2. Plan and review | `references/plan-and-review.md` | Reviewed plan with a decision ledger, approved before execution |
 | 3. Execute | `references/execution.md` | Branch of green commits, GPU-owed ledger, rc image |
@@ -30,6 +30,20 @@ The fork branch and its tag share a name, so pass full ref paths. The simulation
 
 Then measure drift per file the fork touches (`git diff --numstat <merge-base>..<new-tag> -- <path>`), list files changed on both sides, and check upstream log titles for the fork's areas to find absorbed patches. Absorption is a content question, not a SHA question.
 
+Before the first pick, set up the runner and record the baselines. Write two untracked inputs in the port worktree:
+
+- `docs/superpowers/port.env`, sourced by every script: `PORT_BASE` (cut point), `PORT_IMAGE` (upstream image at the cut point), `PORT_RUST_IMAGE`, `PORT_RUN`, `PORT_BASELINE`, `PORT_STATE` (run output, baselines, and backups outside the worktree), `PORT_SITE` (the image's Python package directory) and `PORT_PATH_MAP` (quoted, space-separated `old=new` prefixes for test paths upstream moved, may be empty).
+- `docs/superpowers/suites.txt`, one suite per line: a name, then its pytest paths.
+
+```bash
+scripts=.claude/skills/porting-fork-patches/scripts
+source docs/superpowers/port.env
+bash "$scripts/baseline.sh" "$PORT_BASELINE/stock"
+# once per source branch, from this worktree: TREE is a checkout of the branch,
+# IMAGE and BASE are the upstream image and commit that branch was cut from
+IMAGE=<image> TREE=<checkout> BASE=<commit> bash "$scripts/baseline.sh" "$PORT_BASELINE/<branch>"
+```
+
 ## Rules that held in every port
 
 1. **A clean merge is not a correct merge.** The worst defect of every port sat in a file that merged without conflict: duplicate method definitions that Python resolves silently, feature guards that invert, upstream capability gates with no hardware check. Run a redefinition lint on every merged file and read upstream's new code paths the fork never had to think about.
@@ -37,7 +51,7 @@ Then measure drift per file the fork touches (`git diff --numstat <merge-base>..
 3. **Keep ported commits behaviorally equivalent to the source branch.** Adaptations are separate, labeled commits. Defects inherited from the source branch are fixed afterwards in their own commits, each with a red-to-green proof.
 4. **Fold only adjacent commits**, or commits where no intervening commit touches the same files. Never split interleaved hunks with `git add -p`.
 5. **Re-pinning a hash is not a fix.** Read the moved file and confirm its semantics before updating a pin.
-6. **Record the baseline before the first pick**, with the exact invocation the final run will use, suites run serially, failures decomposed by class: red on stock, GPU-owed, regression. Gate on collected test names and counts as well as on the failure diff.
+6. **Record the baseline before the first pick**: use `scripts/baseline.sh`, with the exact invocation the final run will use, suites run serially, failures decomposed by class: red on stock, GPU-owed, regression. Gate each task on `scripts/new-red.sh` printing nothing, never on totals.
 7. **Merge old test files into the new base, never check them out.** A checkout silently drops upstream's regression tests for that file.
 8. **Verify the plan against the repository.** Every claim in a plan or fix wave carries a re-runnable check. Review at least two rounds, the second scoped to regions the fix wave changed, and stop when a round's confirmed defects are all regressions from the previous wave.
 9. **A fresh reviewer per task who re-runs the gate.** The implementer's report is not evidence.
@@ -60,7 +74,7 @@ Then measure drift per file the fork touches (`git diff --numstat <merge-base>..
 ## Unsettled across ports
 
 | Question | Working default |
-|---|---|
+| --- | --- |
 | Is an upstream-side or static claim enough for `DROP-ABSORBED`? | No for anything runtime-visible, boot stock upstream. When no device is free at the drop point, the drop is carried on code-reading evidence and the boot probe is written down for the next GPU window. |
 | Fix source-branch defects during the port? | No, land them after as labeled commits. Each entry gets a constructible red state, or is closed as no-defect with evidence, or stays GPU-owed with its bound recorded. |
 | Baseline with known deterministic errors | Fix the invocation and re-record before the first pick. A device-dependent or network-dependent failure is not deterministic, so it is carried to its rerun window and ledgered rather than fixed. |

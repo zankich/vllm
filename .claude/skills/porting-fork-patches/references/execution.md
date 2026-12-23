@@ -52,15 +52,29 @@ Mechanics of applying the stack: workspace, execution mode, per-class mechanics,
   `vllm[audio]` silently downgraded NCCL from 2.30.7 to 2.29.7 in one port. Pin the version
   explicitly and assert it in the build.
 
-- **Capture the baseline with the exact invocation the final validation will use**, including the
-  fork-only test files that stock cannot see. Run the suites serially, two GPU suites running
-  in parallel put their contention failures into the baseline and it looks like a clean reference
-  that it is not. Decompose the baseline by failure class, not by count.
+- **Use the runner in `scripts/`, do not write one.** The scripts read `docs/superpowers/port.env`
+  from the worktree they are invoked in, so a new port writes its own `port.env` and `suites.txt`
+  (see the Stage 1 quick path) and changes no script. Each script's header gives its arguments and
+  exit codes:
+
+  | Script | Use |
+  | --- | --- |
+  | `suite.sh <label> <pytest args>` | Run tests on the CPU in the upstream image with the worktree's `vllm/` changes, committed or not, mounted over the installed package |
+  | `new-red.sh <label>.xml` | Print each node the run fails, or loses, that the stock baseline does not |
+  | `baseline.sh <dir> [suites-file]` | Run and collect every suite serially into `<dir>` |
+  | `rust-test.sh <cargo test args>` | Run the Rust tests in the pinned toolchain image |
+  | `backup.sh <task>` | Back up the plan, map and ledger, and record the task's start sha |
+
+- **Capture the baseline with `scripts/baseline.sh`**, the invocation the final validation will
+  use. Stock cannot see the fork-only test files, so record each source branch as well. The script
+  runs the suites serially, because two GPU suites running in parallel put their contention
+  failures into the baseline and it looks like a clean reference that it is not. Decompose the
+  baseline by failure class, not by count.
 
 - **Ban `git clean` in every dispatch, and ban touching `docs/` and `.superpowers/`.** A plan file
   living in an untracked `docs/superpowers/plans/` directory was destroyed mid-port by a `git
-  clean` and had to be reconstructed from edit history. Keep a copy of the plan outside the
-  worktree as well.
+  clean` and had to be reconstructed from edit history. Start every task with
+  `scripts/backup.sh <task>`, which keeps a copy outside the worktree.
 
 - **Use absolute paths in every dispatch.** Agent threads reset their working directory between
   shell calls, and a relative path that worked in one call silently resolves somewhere else in
@@ -228,10 +242,14 @@ matching mechanic. Do not use one mechanic for the whole stack.
   decomposed into 123 baseline-red-on-stock and 77 GPU-memory. None were regressions, but that
   was only knowable because the baseline was captured first.
 
-- **Gate on collected test names and counts as well as on the failure diff.** A deleted, renamed,
-  or skipped test produces no failure and is a silent regression. The strongest acceptance gate in
-  any of the ports was a count of collected test names before and after a test file merge, which
-  turned a silent deletion of thirteen upstream regression tests into a red line.
+- **A task gates on `scripts/new-red.sh` printing nothing, never on totals.** Run the task's paths
+  with `suite.sh <label>`, then `new-red.sh <label>.xml`. Every line it prints is fixed, or
+  ledgered by node id as GPU-owed or as a test the task deliberately replaced. A deleted, renamed
+  or newly skipped test produces no failure and is a silent regression, so the script prints it as
+  `lost`. Comparing test names across a test file merge is what turned a silent deletion of
+  thirteen upstream regression tests into a red line, and equal totals can hide one test lost and
+  another gained. For the final sweep, `new-red.sh --whole-reference <run-dir> <ref-dir>` also
+  reports tests whose whole file is gone.
 
 - **Merge fork-only test files into the new base. Never check them out from the fork.** Checking
   out a file replaces the upstream version and silently drops upstream's own regression tests for
