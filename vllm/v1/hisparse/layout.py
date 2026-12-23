@@ -336,6 +336,31 @@ def _fill_hisparse_groups(
     ]
 
 
+def _hisparse_logical_block_bytes(
+    vllm_config: VllmConfig,
+    host_group: KVCacheGroup,
+    host_block_stride: int,
+    shared_host_pool: bool,
+) -> int:
+    """What one host block costs a replica: the whole group's layers, once.
+    Stages of one pipeline divide this one figure."""
+    specs = host_group.global_kv_cache_specs
+    gqa_specs = [
+        spec for spec in specs.values() if not isinstance(spec, MLAAttentionSpec)
+    ]
+    if gqa_specs:
+        # Holds when TP splits the KV heads rather than replicating them, so that
+        # tensor_parallel_size <= total_num_kv_heads counts each rank once.
+        total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        return sum(
+            spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
+            for spec in gqa_specs
+        )
+    if shared_host_pool:
+        return host_block_stride
+    return sum(spec.page_size_bytes for spec in specs.values())
+
+
 def create_hisparse_layout(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroup],
@@ -343,6 +368,12 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
+    if not host_group.kv_cache_specs:
+        stage_layers = sorted({name for group in groups for name in group.layer_names})
+        raise ValueError(
+            f"Pipeline stage of {len(stage_layers)} layers, {stage_layers[0]} to "
+            f"{stage_layers[-1]}, has no HiSparse host layers."
+        )
     gqa_host_specs = [
         spec
         for spec in host_group.kv_cache_specs.values()
@@ -353,13 +384,9 @@ def create_hisparse_layout(
         host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
-    logical_block_bytes = host_block_stride
-    if gqa_host_specs:
-        total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
-        logical_block_bytes = sum(
-            spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_host_specs
-        )
+    logical_block_bytes = _hisparse_logical_block_bytes(
+        vllm_config, host_group, host_block_stride, shared_host_pool
+    )
     gpu_block_size = host_group.block_size
     # A vLLM-managed indexer offload tier holds the same tokens as the host
     # pool, so the budget is split in proportion to their per-token sizes,

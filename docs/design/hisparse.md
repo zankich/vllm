@@ -83,7 +83,11 @@ exceeds the K/V head count still consume physical memory in each rank's pool.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
-to complete host blocks.
+to complete host blocks. Under pipeline parallelism every stage uses the same
+host block count, sized from the whole model's layers, and each stage pins only
+its own layers' share, so the stages' pinned bytes together make up one
+replica's budget. `hisparse_config.auto_total_host_mem_gib` does not support
+pipeline parallelism, so set `host_pool_gib` there.
 
 Startup logs report two concurrency bounds at `max_model_len`. The generic
 `Maximum concurrency` line charges each request its full admission footprint,

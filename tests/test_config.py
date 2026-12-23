@@ -1165,16 +1165,43 @@ def test_hisparse_rejects_decode_context_parallelism(monkeypatch):
         )
 
 
-def test_hisparse_rejects_pipeline_parallelism(monkeypatch):
+def test_hisparse_accepts_pipeline_parallelism(monkeypatch):
     monkeypatch.setattr(
         current_platform,
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
-    with pytest.raises(ValueError, match="pipeline parallelism"):
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(hf_overrides={"index_topk": 128}),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 128},
+        ),
+        parallel_config=ParallelConfig(pipeline_parallel_size=2),
+    )
+    assert vllm_config.attention_config.hisparse_config is not None
+    assert vllm_config.parallel_config.pipeline_parallel_size == 2
+
+
+def test_hisparse_rejects_pipeline_parallelism_with_auto_total_host_mem(monkeypatch):
+    """The indexer offload tier's share of the budget is sized from one stage's
+    layers, so the stages could disagree on the host block count."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    monkeypatch.setattr(current_platform, "device_count", lambda: 2)
+    with pytest.raises(
+        ValueError, match="pipeline parallelism with auto_total_host_mem_gib"
+    ):
         VllmConfig(
-            attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
+            model_config=ModelConfig(hf_overrides={"index_topk": 128}),
+            attention_config=AttentionConfig(
+                hisparse_config=HiSparseConfig(auto_total_host_mem_gib=128)
+            ),
             parallel_config=ParallelConfig(pipeline_parallel_size=2),
         )
 

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import mmap
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+import regex as re
 import torch
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
@@ -13,6 +15,7 @@ from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
     get_kv_cache_configs,
+    hisparse_pp_vllm_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_layer,
@@ -22,8 +25,10 @@ from tests.v1.core.utils import (
     new_mla_spec,
     new_sliding_window_layer,
     plan_kv_cache,
+    qsa_hisparse_stage,
     sliding_window_layer,
     uniform_spec,
+    with_hisparse_derived_layers,
 )
 from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.spec_decode.utils import fake_speculative_config
@@ -287,6 +292,160 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
         for group in hot_groups
     )
+
+
+def test_hisparse_pp_stages_share_one_host_block_count(monkeypatch):
+    """Every stage sizes the host pool against the whole model's host layers,
+    so the stages agree on the host block count a PP1 plan of the same model
+    gives, and the scheduler can hold it. The per-rank stride stays each
+    stage's own page."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+
+    def plan(stages: list[list[int]]) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+        vllm_config = hisparse_pp_vllm_config(
+            max_model_len=128,
+            host_pool_gib=1 / 1024,
+            pipeline_parallel_size=len(stages),
+            tensor_parallel_size=2,
+            index_topk=128,
+        )
+        workers = [
+            with_hisparse_derived_layers(vllm_config, layers)
+            for host_layers in stages
+            for layers in qsa_hisparse_stage(host_layers)
+        ]
+        return plan_kv_cache(vllm_config, workers, [2**30] * len(workers))
+
+    # Two TP ranks per stage, over two stages holding 2 and 3 host layers.
+    scheduler_config, configs = plan([[0, 1], [2, 3, 4]])
+
+    # Five host layers x 16 tokens x 2 heads x K/V x 32 dimensions x 2 bytes =
+    # 20480 B per host block, and 1 MiB holds 51 of them.
+    assert [c.hisparse_host_num_blocks for c in configs] == [51] * 4
+    assert [c.hisparse_host_block_stride for c in configs] == [4096, 4096, 6144, 6144]
+    assert scheduler_config.hisparse_host_num_blocks == 51
+    _, configs = plan([[0, 1, 2, 3, 4]])
+    assert [c.hisparse_host_num_blocks for c in configs] == [51] * 2
+
+
+def test_hisparse_stage_without_host_layers_raises(monkeypatch):
+    """A stage holding none of the HiSparse host layers cannot size the host
+    pool, and names its layer range instead of dividing by its zero bytes."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    layer_configs = [
+        *qsa_hisparse_stage([0, 1]),
+        *qsa_hisparse_stage([], [], [2, 3]),
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "Pipeline stage of 2 layers, model.layers.2.linear_attn to "
+            "model.layers.3.linear_attn, has no HiSparse host layers."
+        ),
+    ):
+        plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
+
+
+def mla_hisparse_layer_configs(indices: list[int]) -> dict[str, KVCacheLayerConfig]:
+    """A worker's MLA-shaped HiSparse layers: a replicated host layer and its
+    indexer per layer index."""
+    return {
+        f"model.layers.{index}.self_attn": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            )
+        )
+        for index in indices
+    } | {
+        f"model.layers.{index}.self_attn.indexer": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        )
+        for index in indices
+    }
+
+
+@pytest.mark.parametrize(
+    "pipeline_parallel_size,shared_host_pool",
+    [(2, False), (1, False), (1, True)],
+    ids=["pp2-private-pools", "pp1-private-pool", "pp1-shared-pool"],
+)
+def test_hisparse_mla_host_block_counts_one_replica(
+    monkeypatch, pipeline_parallel_size, shared_host_pool
+):
+    """`host_pool_gib` is one replica's logical MLA cache: a private host block
+    is one copy of the whole model's pages, however many TP ranks pin it, and
+    every stage holds the same block count. With the shared pool the rounded
+    stride is the block; that page is deliberately not 4096-aligned."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    tensor_parallel_size = 2
+    host_pool_bytes = 2**30
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=host_pool_bytes / 2**30,
+        pipeline_parallel_size=pipeline_parallel_size,
+        tensor_parallel_size=tensor_parallel_size,
+        index_topk=128,
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    if not shared_host_pool:
+        vllm_config.parallel_config.distributed_executor_backend = "ray"
+    # Three host layers on the one stage of the PP1 cases, so the shared host
+    # page is 3 x 18432 B and lands off the 4096 B alignment.
+    stages = [[0, 1], [2, 3]] if pipeline_parallel_size == 2 else [[0, 1, 2]]
+    layer_configs = [
+        mla_hisparse_layer_configs(indices)
+        for indices in stages
+        for _ in range(tensor_parallel_size)
+    ]
+
+    _, configs = plan_kv_cache(vllm_config, layer_configs, [2**30] * len(layer_configs))
+
+    assert len(configs) == pipeline_parallel_size * tensor_parallel_size
+    assert {c.hisparse_shared_host_pool for c in configs} == {shared_host_pool}
+    (host_num_blocks,) = {c.hisparse_host_num_blocks for c in configs}
+    if shared_host_pool:
+        (host_group,) = [
+            group for group in configs[0].kv_cache_groups if group.host_resident
+        ]
+        assert host_group.page_size_bytes % mmap.PAGESIZE
+        stride = configs[0].hisparse_host_block_stride
+        assert stride is not None and stride > host_group.page_size_bytes
+        assert host_num_blocks == host_pool_bytes // stride
+    else:
+        # 16 tokens x 576 dimensions x 2 bytes per host layer, over all of them.
+        model_page = 18432 * sum(len(indices) for indices in stages)
+        assert host_num_blocks == host_pool_bytes // model_page
 
 
 @pytest.mark.parametrize(
@@ -773,6 +932,20 @@ def test_kv_cache_group_for_layers():
         "layer1": layer_a.spec,
         "layer3": layer_a.spec,
     }
+
+
+def test_projected_group_keeps_every_layers_spec():
+    """A stage holding some of a group's layers still describes every layer of
+    the whole group, so a per-layer byte count spans the model. Projecting the
+    group again or copying it, as a worker does, keeps that."""
+    group = new_kv_cache_group(["a", "b", "c"], new_kv_cache_spec())
+    projected = group.for_layers({"a"})
+
+    assert projected.layer_names == ["a"]
+    assert list(projected.global_kv_cache_specs) == ["a", "b", "c"]
+    assert group.global_kv_cache_specs is group.kv_cache_specs
+    for copied in (projected.for_layers(()), deepcopy(projected)):
+        assert copied.global_kv_cache_specs == group.kv_cache_specs
 
 
 def test_pipeline_stages_describe_every_stage():

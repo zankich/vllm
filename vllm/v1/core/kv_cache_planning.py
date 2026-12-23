@@ -1395,7 +1395,7 @@ def plan_kv_cache(
         )
 
     cache_config = vllm_config.cache_config
-    # HiSparse sizes its host pool when it places it, and rejects PP.
+    # Every stage places the same number of HiSparse host blocks.
     host_pool = stage_configs[0]
     scheduler_config = KVCacheConfig(
         num_blocks=num_blocks,
