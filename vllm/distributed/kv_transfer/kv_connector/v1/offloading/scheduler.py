@@ -13,6 +13,7 @@ from collections.abc import (
 )
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -277,7 +278,17 @@ class _StoreJobSink:
 
     @property
     def may_free_room(self) -> bool:
-        return self._scheduler._has_pending_work()
+        return self._scheduler._has_pending_work() or self._has_waiting_plan
+
+    @cached_property
+    def _has_waiting_plan(self) -> bool:
+        """Whether an unfinished request holds a committed plan, whose pins are
+        released without a transfer. No plan changes while store jobs are built,
+        so one scan serves every drain of the step."""
+        return any(
+            req_status.committed_plan is not None and not req_status.req.is_finished()
+            for req_status in self._scheduler._req_status.values()
+        )
 
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
