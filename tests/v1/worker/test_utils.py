@@ -3,6 +3,7 @@
 
 import dataclasses
 import mmap
+import time
 from collections import deque
 from contextlib import nullcontext
 from functools import partial
@@ -268,7 +269,7 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     worker.dma_stream = None
     worker.shared_host_region = None
     worker._completed_host_copy_dst_ids = []
-    worker._metrics_calls = 0
+    worker._next_metrics_time = 0.0
     worker._metrics_event = MagicMock()
     worker._metrics_pending = False
     worker.leader_runtimes = []
@@ -300,7 +301,6 @@ def _as_cache_handles(*handles: SimpleNamespace) -> list[HiSparseCacheHandle]:
 
 def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeypatch):
     worker = _make_hisparse_worker()
-    worker._metrics_calls = hisparse_worker_module._METRICS_INTERVAL - 1
     worker._metrics_pending = False
     worker._metrics_event = MagicMock()
     worker._metrics_event.query.return_value = True
@@ -333,6 +333,91 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
         "host_block_idle_before_evict_seconds": [],
         "host_block_reuse_gap_seconds": [],
     }
+
+
+def _hisparse_stats_group() -> SimpleNamespace:
+    return SimpleNamespace(
+        swap_stats=torch.tensor([12, 4], dtype=torch.uint64),
+        swap_stats_host=torch.empty(2, dtype=torch.uint64),
+        stats_row_bytes=16,
+        copy_stream=MagicMock(),
+    )
+
+
+def test_hisparse_worker_snapshots_counters_on_a_time_cadence(monkeypatch):
+    """Counters reach the stats log within seconds, however few steps run."""
+    worker = _make_hisparse_worker()
+    worker._metrics_event.query.return_value = True
+    group = _hisparse_stats_group()
+    worker.leader_runtimes = [SimpleNamespace(index_group=group, rows_per_unit=1)]  # type: ignore[list-item]  # runtime stand-in
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock)
+
+    assert worker.get_kv_connector_stats() is None
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.data["cache_hits"] == [12]
+    assert worker._metrics_event.record.call_count == 1
+
+    now[0] += hisparse_worker_module._METRICS_INTERVAL_S
+    group.swap_stats.copy_(torch.tensor([3, 1], dtype=torch.uint64))
+    assert worker.get_kv_connector_stats() is None
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.data["cache_misses"] == [1]
+    assert worker._metrics_event.record.call_count == 2
+
+
+def test_hisparse_worker_reports_pending_snapshot_once_when_it_completes(
+    monkeypatch,
+):
+    """A snapshot whose copy is still in flight blocks the next one and is
+    reported exactly once, when its event completes."""
+    worker = _make_hisparse_worker()
+    worker._metrics_event.query.side_effect = [False, True, True]
+    group = _hisparse_stats_group()
+    worker.leader_runtimes = [SimpleNamespace(index_group=group, rows_per_unit=1)]  # type: ignore[list-item]  # runtime stand-in
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock)
+
+    assert worker.get_kv_connector_stats() is None
+    now[0] += hisparse_worker_module._METRICS_INTERVAL_S
+    group.swap_stats.copy_(torch.tensor([3, 1], dtype=torch.uint64))
+    assert worker.get_kv_connector_stats() is None
+    assert worker._metrics_event.record.call_count == 1
+    assert group.swap_stats.tolist() == [3, 1]
+
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["cache_hits"] == [12]
+    assert stats.data["cache_misses"] == [4]
+    assert stats.data["host_to_device_bytes"] == [64]
+    assert worker._metrics_event.record.call_count == 2
+
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["cache_hits"] == [3]
+    assert stats.data["cache_misses"] == [1]
+
+
+def test_hisparse_worker_stats_count_rows_of_multi_row_units(monkeypatch):
+    """Hits and misses are counted in units and reported in rows."""
+    worker = _make_hisparse_worker()
+    group = _hisparse_stats_group()
+    group.swap_stats_host.copy_(group.swap_stats)
+    worker.leader_runtimes = [SimpleNamespace(index_group=group, rows_per_unit=4)]  # type: ignore[list-item]  # runtime stand-in
+    worker._metrics_pending = True
+    worker._metrics_event.query.return_value = True
+    worker._next_metrics_time = float("inf")
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["cache_hits"] == [48]
+    assert stats.data["cache_misses"] == [16]
+    assert stats.data["host_to_device_bytes"] == [64]
 
 
 def test_hisparse_row_mirrors_follow_runner_request_order():
