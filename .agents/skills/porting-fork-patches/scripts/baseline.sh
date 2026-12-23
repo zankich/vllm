@@ -2,6 +2,7 @@
 # Record a baseline: run every suite of the suites file serially through suite.sh, then
 # collect it, and keep the junit, text and collected node ids in one directory.
 # Usage: [IMAGE=..] [TREE=..] [BASE=..] baseline.sh <dir> [suites-file]
+# Every .xml, .txt and .collect file already in <dir> is removed first.
 # A suites line is a name followed by pytest arguments, split on whitespace.
 # Output: <dir>/<name>.{xml,txt,collect} and <dir>/summary.txt with one line per suite:
 # name passed failed errors skipped collected, with dashes for counts that do not exist.
@@ -29,6 +30,7 @@ fi
 
 readarray -t lines <"$suites"
 mkdir -p "$dir"
+rm -f "$dir"/*.{xml,txt,collect}
 : >"$dir/summary.txt"
 
 status=0
@@ -39,7 +41,6 @@ for line in "${lines[@]}"; do
   fi
   name=${fields[0]}
   args=("${fields[@]:1}")
-  rm -f "$PORT_RUN/$name".{xml,txt,collect} "$dir/$name".{xml,txt,collect}
 
   rc=0
   COLLECT='' bash "$script_dir/suite.sh" "$name" "${args[@]}" || rc=$?

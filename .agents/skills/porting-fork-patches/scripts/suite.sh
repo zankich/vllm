@@ -38,19 +38,23 @@ base=${BASE:-$PORT_BASE}
 tree=$(git -C "${TREE:-$root}" rev-parse --show-toplevel)
 hf_cache=$PORT_STATE/hf-cache
 
+# Clear this mode's old output before any early exit. A collect run keeps the junit,
+# which baseline.sh has not moved yet.
+mkdir -p "$PORT_RUN" "$hf_cache"
+if [[ ${COLLECT:-} == 1 ]]; then
+  text=$PORT_RUN/$label.collect
+  rm -f "$text"
+else
+  text=$PORT_RUN/$label.txt
+  rm -f "$text" "$PORT_RUN/$label.xml"
+fi
+
 deleted=$(git -C "$tree" diff --name-only --no-renames --diff-filter=D "$base" -- vllm/)
 if [[ -n $deleted ]]; then
   printf 'a mount cannot delete:\n%s\n' "$deleted" >&2
   exit 4
 fi
 
-mkdir -p "$PORT_RUN" "$hf_cache"
-if [[ ${COLLECT:-} == 1 ]]; then
-  text=$PORT_RUN/$label.collect
-else
-  text=$PORT_RUN/$label.txt
-  rm -f "$PORT_RUN/$label.xml"
-fi
 : >"$text"
 
 args=()
@@ -82,7 +86,7 @@ if [[ -d $tree/calib ]]; then
   mounts+=(--mount "type=bind,src=$tree/calib,dst=/w/calib,readonly")
 fi
 changed=$(
-  git -C "$tree" -c core.quotePath=false diff --name-only --no-renames --diff-filter=AM "$base" -- vllm/
+  git -C "$tree" -c core.quotePath=false diff --name-only --no-renames --diff-filter=AMT "$base" -- vllm/
   git -C "$tree" -c core.quotePath=false ls-files --others --exclude-standard -- vllm/
 )
 if [[ -n $changed ]]; then

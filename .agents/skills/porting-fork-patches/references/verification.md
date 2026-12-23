@@ -262,7 +262,8 @@ recorded:
   are decomposed.
 - Every new test was observed red before its fix, and the red signal was re-derived from the
   reverted code.
-- The collected test names and counts match the baseline set plus exactly the intended additions.
+- No test the baseline passed is missing: `scripts/new-red.sh --whole-reference <run-dir> <ref-dir>`
+  prints nothing beyond ledgered nodes.
 - Every re-authored commit group has been mechanically diffed against its source fork commits,
   and every delta is an explained adaptation or a ledgered finding.
 - Every suite the port touched has been run, and the failure set is the baseline set plus nothing
