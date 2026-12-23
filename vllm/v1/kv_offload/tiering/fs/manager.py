@@ -364,7 +364,12 @@ class FileSystemTierManager(SecondaryTierManager):
                 for i, (path, k, offset) in enumerate(
                     zip(paths[:loaded], keys[:loaded], offsets[:loaded])
                 ):
-                    stored = integrity.read_record(path)
+                    try:
+                        stored = integrity.read_record(path)
+                    except FileNotFoundError as exc:
+                        # Blocks before this one verified and are kept.
+                        exc.num_succeeded = i  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                        raise
                     if stored is None or stored != (
                         bytes(k),
                         integrity.block_checksum(

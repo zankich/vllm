@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs import manager as fs_manager_module
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -2299,6 +2300,26 @@ def test_postcheck_failure_keeps_verified_prefix(fs_tier):
     assert os.path.exists(tier.file_mapper.get_file_name(key(0)))
     assert tier.lookup(key(0), ctx) == LookupResult.HIT
     assert tier.lookup(key(1), ctx) == LookupResult.MISS
+
+
+def test_file_vanishing_after_the_read_keeps_verified_prefix(fs_tier, monkeypatch):
+    """A file removed between the read and the check after it ends the batch
+    there, like one removed before the read: the blocks before it are kept."""
+    tier, tensor = fs_tier
+    _store_blocks(tier, tensor, [(0, 0.25), (1, 0.75)])
+    path1 = tier.file_mapper.get_file_name(key(1))
+    read = fs_manager_module.batch_load_block
+
+    def read_then_remove(*args):
+        read(*args)
+        os.remove(path1)
+
+    monkeypatch.setattr(fs_manager_module, "batch_load_block", read_then_remove)
+    tier.submit_load(make_job(2, [key(0), key(1)], [2, 3], is_promotion=True))
+    [result] = drain(tier)
+    assert not result.success
+    assert result.successful_keys == (key(0),)
+    assert torch.all(tensor[2] == 0.25)
 
 
 @pytest.mark.parametrize("use_c_ext", [True, False])

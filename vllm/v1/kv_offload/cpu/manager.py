@@ -536,9 +536,8 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None or not chunk.is_ready:
                 logger.warning(
-                    "CPU offload tier: key %.16s vanished before its load "
-                    "(evicted after this request's lookup confirmed it); "
-                    "failing the load",
+                    "CPU offload tier: key %.16s is no longer readable at its "
+                    "load; failing the load",
                     key.hex(),
                 )
                 raise OffloadKeyVanishedError(key)

@@ -4137,7 +4137,9 @@ def test_prepare_load_raises_on_vanished_key_before_consuming(caplog_vllm):
     ):
         manager.prepare_load(to_keys([2, 1]), [16, 32], ctx_a)
     assert excinfo.value.key == to_key(1)
-    assert len([r for r in caplog_vllm.records if "vanished" in r.message]) == 1
+    assert (
+        len([r for r in caplog_vllm.records if "no longer readable" in r.message]) == 1
+    )
 
     # Key 2 is untouched: no load reference taken (all-or-nothing), and the
     # rejected chunk's slot left the evictable count with it.
@@ -4397,6 +4399,54 @@ def test_cpu_pending_plan_keeps_pins_when_unscheduled():
     _end_schedule(manager)
     assert state.commit_pins == set()
     assert [_ref_cnt(manager, key) for key in (readable, pending)] == [0, 0]
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
+    """A plan whose pending key never lands, because its store failed or was
+    quarantined, stops waiting: the next schedule end releases its readable
+    key, and the same set no longer commits."""
+    manager = make_cpu_manager(num_chunks=4)
+    readable, pending = to_keys([95, 96])
+    writer = _new_request(manager, "writer")
+    _store_ready(manager, [readable], writer)
+    assert manager.prepare_store(
+        [pending], [32], writer, trigger=StoreTrigger.ON_COMPUTE
+    )
+    ctx = _new_request(manager, "req-a")
+    assert manager.commit_hits([readable, pending], [16, 32], ctx) is not None
+    _end_schedule(manager)
+    assert _ref_cnt(manager, readable) == 1
+
+    failed = CompletedTransfer(
+        [pending],
+        [32],
+        writer,
+        trigger=StoreTrigger.ON_COMPUTE,
+        success=False,
+        fatal=fatal,
+    )
+    manager.on_step_end(StepEndContext([failed]))
+    _end_schedule(manager)
+
+    assert _ref_cnt(manager, readable) == 0
+    assert manager.commit_hits([readable, pending], [16, 32], ctx) is None
+    assert _ref_cnt(manager, readable) == 0
+
+
+def test_cpu_plans_sharing_a_key_each_hold_a_pin():
+    manager = make_cpu_manager(num_chunks=4)
+    chunk = to_key(97)
+    _store_ready(manager, [chunk], _new_request(manager, "writer"))
+    first, second = (_new_request(manager, req_id) for req_id in ("req-a", "req-b"))
+    for ctx in (first, second):
+        assert manager.commit_hits([chunk], [16], ctx) is not None
+    assert _ref_cnt(manager, chunk) == 2
+
+    manager.on_request_finished(first)
+    assert _ref_cnt(manager, chunk) == 1
+    _end_schedule(manager)
+    assert _ref_cnt(manager, chunk) == 0
 
 
 def test_cpu_reset_between_commit_and_load_raises_vanished():
