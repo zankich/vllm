@@ -54,7 +54,8 @@ vllm serve DSA_MODEL --kv-transfer-config '{
 ```
 
 The flag sizes the indexer tier by token count rather than bytes, so the two
-pools always cover the same tokens. It also counts the tier's copies: one per
+pools cover the same tokens, except on hybrid models, whose other
+device-resident groups share the tier's chunks. It also counts the tier's copies: one per
 node when the TP ranks share it (MLA on CUDA or XPU), otherwise one per rank,
 which an explicit `cpu_bytes_to_use` must include.
 
@@ -83,7 +84,12 @@ exceeds the K/V head count still consume physical memory in each rank's pool.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
-to complete host blocks.
+to complete host blocks. Under pipeline parallelism every stage uses the same
+host block count, sized from the whole model's layers, and each stage pins only
+its own layers' share, so the stages' pinned bytes together make up one budget
+per copy. QSA pins one copy. MLA pins one copy per tensor-parallel rank, because
+the shared allocation needs a single stage. `hisparse_config.auto_total_host_mem_gib` does not support
+pipeline parallelism, so set `host_pool_gib` there.
 
 Startup logs report two concurrency bounds at `max_model_len`. The generic
 `Maximum concurrency` line charges each request its full admission footprint,
@@ -273,7 +279,9 @@ offload tier, a prefix is lost as soon as its indexer blocks are evicted from
 the GPU pool, long before the host pool fills. With
 `hisparse_config.auto_total_host_mem_gib`, vLLM adds an `OffloadingConnector` under prefix
 caching and splits the budget between the HiSparse host pool and the indexer
-tier so that both hold the same tokens.
+tier so that both hold the same tokens. The split counts only the indexer's
+pages. On hybrid models the other offloaded groups share the tier's chunks, so
+the tier holds fewer tokens than the host pool.
 
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it

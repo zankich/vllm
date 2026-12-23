@@ -818,6 +818,11 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # The whole group's layer specs, set on a group projected onto a pipeline
+    # stage.
+    unprojected_kv_cache_specs: dict[str, KVCacheSpec] = field(
+        default_factory=dict, compare=False
+    )
 
     @classmethod
     def from_layers(
@@ -845,6 +850,12 @@ class KVCacheGroup:
     def layer_names(self) -> list[str]:
         return list(self.kv_cache_specs)
 
+    @property
+    def global_kv_cache_specs(self) -> dict[str, KVCacheSpec]:
+        """The cache layout of each layer of the whole group, the same on every
+        pipeline stage."""
+        return self.unprojected_kv_cache_specs or self.kv_cache_specs
+
     def for_layers(self, layers: Container[str]) -> KVCacheGroup:
         """The group holding only those of its layers in `layers`."""
         return replace(
@@ -854,6 +865,7 @@ class KVCacheGroup:
                 for name, spec in self.kv_cache_specs.items()
                 if name in layers
             },
+            unprojected_kv_cache_specs=self.global_kv_cache_specs,
         )
 
     @property

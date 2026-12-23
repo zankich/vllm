@@ -2224,8 +2224,15 @@ class VllmConfig:
         if self.attention_config.hisparse_config is not None:
             if current_platform.get_hisparse_backend_cls() is None:
                 raise ValueError("The current platform does not support HiSparse.")
-            if self.parallel_config.pipeline_parallel_size > 1:
-                raise ValueError("HiSparse does not support pipeline parallelism.")
+            if (
+                self.parallel_config.pipeline_parallel_size > 1
+                and self.attention_config.hisparse_config.auto_total_host_mem_gib
+                is not None
+            ):
+                raise ValueError(
+                    "HiSparse does not support pipeline parallelism with "
+                    "auto_total_host_mem_gib."
+                )
             if self.parallel_config.decode_context_parallel_size > 1:
                 raise ValueError(
                     "HiSparse does not support decode context parallelism."
