@@ -18,8 +18,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.kernels.triton_compile import SM86_SHARED_MEMORY_BYTES, compile_launches
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     _is_supported_kv_cache_dtype,
 )
@@ -654,6 +656,57 @@ def test_bf16_large_head_prefill_below_sm89_keeps_the_tuned_launch():
     )
     assert kwargs.get("num_stages") == 2
     assert kwargs["TILE_SIZE"] == 32
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
+@pytest.mark.parametrize(
+    ("head_size", "queries_per_kv", "num_tokens"),
+    [(256, 128, 64), (512, 64, 64), (512, 64, 1)],
+)
+def test_largest_fp8_launches_compile_and_fit_sm86(
+    head_size, queries_per_kv, num_tokens
+):
+    """The widest e5m2 KV launches, prefill and split-K decode, compile for
+    SM86 and stay within its shared memory."""
+    from vllm.v1.attention.ops import triton_unified_attention as tua
+
+    segments = 16
+    q = torch.zeros(num_tokens, queries_per_kv, head_size, dtype=torch.bfloat16)
+    kv = torch.zeros(8, 16, 1, head_size, dtype=torch.float8_e5m2)
+    scratch = torch.zeros(num_tokens, queries_per_kv, segments, head_size)
+    with (
+        patch.object(tua, "current_platform", _FakePlatform(86)),
+        compile_launches(86) as kernels,
+    ):
+        tua.unified_attention(
+            q,
+            kv,
+            kv.clone(),
+            torch.zeros_like(q),
+            torch.tensor([0, num_tokens], dtype=torch.int32),
+            num_tokens,
+            torch.tensor([64], dtype=torch.int32),
+            64,
+            1.0,
+            True,
+            (-1, -1),
+            torch.zeros(1, 8, dtype=torch.int32),
+            0.0,
+            None,
+            torch.ones(1),
+            torch.ones(1),
+            seq_threshold_3D=128,
+            num_par_softmax_segments=segments,
+            softmax_segm_output=scratch,
+            softmax_segm_max=scratch[..., 0],
+            softmax_segm_expsum=scratch[..., 0],
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        )
+    assert [kernel.metadata.name for kernel in kernels] == (
+        ["kernel_unified_attention"] + ["reduce_segments"] * (num_tokens == 1)
+    )
+    for kernel in kernels:
+        assert kernel.metadata.shared <= SM86_SHARED_MEMORY_BYTES
 
 
 # --- end-to-end on a real sub-SM89 GPU: store + prefill as e5m2 ---
