@@ -270,6 +270,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             if mmap_region is not None
             else memoryview(b"")
         )
+        self._arm_integrity(self._kv_memoryview.cast("B"))
 
     def prepare_write(
         self,
@@ -370,6 +371,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     @override
     def shutdown(self) -> None:
         super().shutdown()
+        if self._kv_bytes is not None:
+            self._kv_bytes.release()
+        self._kv_bytes = None
+        self._integrity = None
         self._kv_memoryview.release()
         if self._mmap_region is not None:
             self._mmap_region.cleanup()

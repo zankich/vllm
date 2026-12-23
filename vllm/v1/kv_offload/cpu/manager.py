@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.cpu.hints import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.integrity import block_checksum
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -78,6 +79,8 @@ class _RequestCacheAccess:
     # per request: a retry of a failed offer, or a re-offer after preemption,
     # is not another use of the content.
     counted_keys: set[OffloadKey] = field(default_factory=set)
+    # Keys whose slot checksum this request already verified.
+    verified_keys: set[OffloadKey] = field(default_factory=set)
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -120,6 +123,12 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+
+        # Slot checksums, armed by a subclass that has a view of the tier's
+        # bytes. Unarmed managers have no buffer to checksum and serve every
+        # ready chunk. Corruption before the record is taken is not detectable.
+        self._kv_bytes: memoryview | None = None
+        self._integrity: dict[OffloadKey, bytes] | None = None
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -164,7 +173,34 @@ class CPUOffloadingManager(OffloadingManager):
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
+        if self._integrity is not None:
+            self._integrity.pop(key, None)
         self._free_list.append(chunk.chunk_id)
+
+    def _arm_integrity(self, kv_bytes: memoryview) -> None:
+        """Checksum every completed store over *kv_bytes*, the tier's slots.
+
+        An empty view, from a tier without a mapping, leaves the checks off.
+        """
+        if kv_bytes:
+            self._kv_bytes = kv_bytes
+            self._integrity = {}
+
+    def _slot_checksum(self, key: OffloadKey) -> bytes:
+        chunk = self._policy.get(key)
+        assert chunk is not None and self._kv_bytes is not None
+        size = len(self._kv_bytes) // self._num_chunks
+        return block_checksum(key, self._kv_bytes[chunk.chunk_id * size :][:size])
+
+    def verify_stored_slot(
+        self, key: OffloadKey, payload: bytes | memoryview
+    ) -> bool | None:
+        """Whether payload matches the checksum recorded when the key's store
+        completed, or None when checksums are off or the key has no record."""
+        recorded = None if self._integrity is None else self._integrity.get(key)
+        if recorded is None:
+            return None
+        return block_checksum(key, payload) == recorded
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -218,6 +254,23 @@ class CPUOffloadingManager(OffloadingManager):
             INVALIDATE_ACTION_TYPE,
             HintKeyOutcomes(applied=applied, not_cached=not_cached, retained=retained),
         )
+
+    def _reject_corrupt_chunk(self, key: OffloadKey) -> None:
+        """Drop an unreferenced ready chunk whose bytes no longer match the
+        checksum recorded at store completion."""
+        chunk = self._policy.get(key)
+        assert chunk is not None and chunk.ref_cnt == 0
+        logger.warning(
+            "CPU offload slot %d for key %.16s%s failed its integrity check; "
+            "evicting it",
+            chunk.chunk_id,
+            key.hex(),
+            " (retained)" if chunk.retained else "",
+        )
+        self._num_evictable_cache_chunks -= 1
+        assert self._num_evictable_cache_chunks >= 0
+        self._remove_chunk(key, chunk)
+        self._add_removed_event([key])
 
     def _get_load_store_spec(
         self,
@@ -360,6 +413,16 @@ class CPUOffloadingManager(OffloadingManager):
             return LookupResult.MISS
         if not chunk.is_ready:
             return LookupResult.HIT_PENDING
+        if self._integrity is not None and chunk.ref_cnt == 0:
+            # Each request hashes a key once and trusts the verdict afterwards.
+            # A referenced chunk is served unverified, since an in-flight load
+            # already reads it.
+            state = self._get_request_cache_access(req_context)
+            if key not in state.verified_keys:
+                if self._slot_checksum(key) != self._integrity.get(key):
+                    self._reject_corrupt_chunk(key)
+                    return LookupResult.MISS
+                state.verified_keys.add(key)
         return LookupResult.HIT
 
     @override
@@ -671,6 +734,8 @@ class CPUOffloadingManager(OffloadingManager):
             self._num_write_pending_chunks -= 1
             # An invalidated store is dropped like a failed one.
             if success and not chunk.invalidated:
+                if self._integrity is not None:
+                    self._integrity[key] = self._slot_checksum(key)
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
                 self._num_evictable_cache_chunks += 1
@@ -782,6 +847,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
+        if self._integrity is not None:
+            self._integrity.clear()
 
         # Quarantined chunks stay allocated: a failed write may still touch them.
         self._free_list = [
