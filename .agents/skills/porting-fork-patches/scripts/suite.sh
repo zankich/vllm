@@ -5,8 +5,8 @@
 # Test paths are the arguments under tests/ or calib/. Write options that take a path
 # as --option=path.
 # Output: $PORT_RUN/<label>.xml and .txt, or <label>.collect with COLLECT=1.
-# Exit: 2 usage, 3 BAD-RC or NO-JUNIT, 4 the tree deletes a vllm/ file, 5 no test path
-# exists, 6 port.env incomplete.
+# Exit: 2 usage, 3 BAD-RC or NO-JUNIT, 4 the tree deletes or renames a vllm/ file, 5 no test
+# path exists, 6 port.env incomplete.
 set -euo pipefail
 
 label=${1:?label}
@@ -38,7 +38,7 @@ base=${BASE:-$PORT_BASE}
 tree=$(git -C "${TREE:-$root}" rev-parse --show-toplevel)
 hf_cache=$PORT_STATE/hf-cache
 
-deleted=$(git -C "$tree" diff --name-only --diff-filter=D "$base" -- vllm/)
+deleted=$(git -C "$tree" diff --name-only --no-renames --diff-filter=D "$base" -- vllm/)
 if [[ -n $deleted ]]; then
   printf 'a mount cannot delete:\n%s\n' "$deleted" >&2
   exit 4
@@ -82,7 +82,7 @@ if [[ -d $tree/calib ]]; then
   mounts+=(--mount "type=bind,src=$tree/calib,dst=/w/calib,readonly")
 fi
 changed=$(
-  git -C "$tree" -c core.quotePath=false diff --name-only --diff-filter=AMR "$base" -- vllm/
+  git -C "$tree" -c core.quotePath=false diff --name-only --no-renames --diff-filter=AM "$base" -- vllm/
   git -C "$tree" -c core.quotePath=false ls-files --others --exclude-standard -- vllm/
 )
 if [[ -n $changed ]]; then
