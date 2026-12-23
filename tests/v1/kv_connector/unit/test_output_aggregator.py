@@ -3,6 +3,7 @@
 
 import pytest
 
+from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
@@ -18,7 +19,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
     MooncakeStoreKVEvents,
 )
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    ECConnectorOutput,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -204,6 +210,32 @@ def test_aggregate_workers_output_with_expected_finished_count():
     # NOTE: This is to showcase dynamic update. Workers are responsible for
     # ensuring "req1" termination in this case
     assert aggregator._send_remaining_count["req1"] == 2
+
+
+def test_aggregate_does_not_write_through_the_shared_empty_output():
+    """An idle output rank yields the shared empty output, which every later
+    idle step returns too. The aggregate must land on a copy that the EC
+    aggregator, chained after this one, still merges onto."""
+    outputs: list[ModelRunnerOutput | None] = [
+        ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput()),
+        ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_recving={"req"}),
+            ec_connector_output=ECConnectorOutput(finished_sending={"mm"}),
+        ),
+    ]
+    assert outputs[0] is EMPTY_MODEL_RUNNER_OUTPUT
+
+    KVOutputAggregator(expected_finished_count=1).aggregate(outputs)
+    result = ECOutputAggregator().aggregate(outputs)
+
+    assert EMPTY_MODEL_RUNNER_OUTPUT.kv_connector_output is None
+    assert EMPTY_MODEL_RUNNER_OUTPUT.ec_connector_output is None
+    assert result is not None
+    assert result.kv_connector_output is not None
+    assert result.kv_connector_output.finished_recving == {"req"}
+    assert result.ec_connector_output is not None
+    assert result.ec_connector_output.finished_sending == {"mm"}
 
 
 def test_replay_preserves_get_and_clear_fields():
