@@ -40,22 +40,6 @@ def iid():
     return str(uuid.uuid4())
 
 
-@pytest.fixture
-def host_register(monkeypatch):
-    """Mock the platform runtime's host registration with registrations capped
-    at seven pages. The same unregister mock backs both pin_mmap_region's
-    rollback path and the region's cleanup() on exit from `_region`.
-    """
-    runtime = MagicMock(spec=DeviceRuntime)
-    register = runtime.register_host
-    register.return_value = True
-    unregister = runtime.unregister_host
-    monkeypatch.setattr(endpoint_module, "MAX_HOST_REGISTER_CHUNK_BYTES", 7 * PAGE_SIZE)
-    monkeypatch.setattr(endpoint_module, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
-    monkeypatch.setattr(region_module, "_NOOP_REGISTRAR", runtime)
-    return register, unregister
-
-
 def test_local_endpoint_rows_and_cleanup(iid):
     """The endpoint exposes one row set per tensor and releases both the rows and
     the region on cleanup."""
