@@ -1493,10 +1493,18 @@ def _hisparse_workers(vllm_config, shape: str):
     "shape",
     ["qfn", "qfn_pp2", "indexer_only_pp2", "mixed_block_sizes_pp2", "uneven_pages_pp2"],
 )
-def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
+@pytest.mark.parametrize(
+    "blocks_per_chunk,first_slot",
+    [(1, 0), (2, 0), (2, 1)],
+    ids=["one_block", "two_blocks", "starts_inside"],
+)
+def test_hisparse_chunks_round_trip(
+    monkeypatch, shape: str, blocks_per_chunk: int, first_slot: int
+):
     """A stored chunk holds exactly its group's span of each block, inside the
-    chunk row the scheduler sizes, and a load writes the same bytes back at the
-    same offsets of the destination blocks and nowhere else."""
+    TP rank's slot of the row the scheduler sizes, and a load writes the same
+    bytes back at the same offsets of the destination blocks and nowhere else.
+    A transfer may start at a later block of the chunk."""
     from tests.v1.kv_connector.unit.offloading_connector.test_config import (
         _plan_hisparse_stages,
     )
@@ -1527,7 +1535,6 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
     runtime = MagicMock(spec=DeviceRuntime)
     runtime.create_copy_engine.return_value = engine
 
-    blocks_per_chunk = 2
     vllm_config, configs = _plan_hisparse_stages(
         monkeypatch,
         2 if shape.endswith("pp2") else 1,
@@ -1537,7 +1544,10 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
         build_offloading_config(vllm_config, c).worker_kv_bytes_per_block
         for c in configs
     }
-    for kv_cache_config in configs[:-1:2]:
+    slot_bytes = row * blocks_per_chunk
+    blocks_per_group = blocks_per_chunk - first_slot
+    for worker_index, kv_cache_config in enumerate(configs[:-1]):
+        tp_rank = worker_index % 2
         group_ids = get_offloading_group_ids(kv_cache_config)
         groups = [kv_cache_config.kv_cache_groups[i] for i in group_ids]
         block_sizes = {group.block_size for group in groups}
@@ -1552,13 +1562,13 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
         width = tensor.page_size_bytes
         assert width <= row
 
-        # One chunk per group between two guard chunks.
+        # One chunk per group between two guard chunks, with a slot per TP rank.
         region = SharedOffloadRegion(
             engine_id=uuid.uuid4().hex,
             num_chunks=len(groups) + 2,
-            rank=0,
-            kv_bytes_per_chunk=round_up(row * blocks_per_chunk, mmap.PAGESIZE),
-            cpu_page_size=row * blocks_per_chunk,
+            rank=tp_rank,
+            kv_bytes_per_chunk=round_up(2 * slot_bytes, mmap.PAGESIZE),
+            cpu_page_size=slot_bytes,
             unlink_owner=True,
             private=True,
         )
@@ -1573,14 +1583,14 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
         )
         chunks = CPULoadStoreSpec(list(range(1, len(groups) + 1)))
 
-        src_blocks = list(range(1, len(groups) * blocks_per_chunk + 1))
+        src_blocks = list(range(1, len(groups) * blocks_per_group + 1))
         dst_blocks = src_blocks[::-1]
         src_ptrs, dst_ptrs = [
             resolve_device_pointers(
                 GPULoadStoreSpec(
                     block_ids,
-                    group_sizes=[blocks_per_chunk] * len(groups),
-                    block_indices=[0] * len(groups),
+                    group_sizes=[blocks_per_group] * len(groups),
+                    block_indices=[first_slot] * len(groups),
                 ),
                 canonical,
             )
@@ -1597,10 +1607,12 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
         expected_cpu = torch.zeros(
             region.num_chunks, region._row_stride, dtype=torch.int8
         )
-        expected_blocks = torch.zeros_like(blocks)
+        # No stored byte is negative, so a load that copies too much shows.
+        expected_blocks = torch.full_like(blocks, -1)
         for i, block_id in enumerate(src_blocks):
-            chunk, slot = divmod(i, blocks_per_chunk)
+            chunk, block = divmod(i, blocks_per_group)
             group = groups[chunk]
+            cpu_offset = tp_rank * slot_bytes + (first_slot + block) * width
             spans = [
                 span
                 for name in group.layer_names
@@ -1612,11 +1624,11 @@ def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
                 assert span.offset + span.length <= group.page_size_bytes
                 page = slice(span.offset, span.offset + span.length)
                 payload = stored[block_id, page]
-                expected_cpu[chunk + 1, slot * width :][page] = payload
+                expected_cpu[chunk + 1, cpu_offset:][page] = payload
                 expected_blocks[dst_blocks[i], page] = payload
         assert torch.equal(cpu.view_as(expected_cpu), expected_cpu)
 
-        blocks.zero_()
+        blocks.fill_(-1)
         assert worker.submit_load(2, chunks, dst_ptrs)
         assert torch.equal(blocks, expected_blocks)
         assert not host.any()
