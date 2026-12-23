@@ -1044,6 +1044,38 @@ def test_cpu_spec_create_worker_region_assignment(
         barrier.assert_called_once_with()
 
 
+@pytest.mark.parametrize("sweep_fails", [False, True])
+def test_cpu_spec_sweeps_orphans_before_its_space_check(monkeypatch, sweep_fails):
+    """An orphan must not fail the node's space check, and a failing sweep must
+    still release the peers waiting at the barrier."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True)
+    block_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=block_bytes * 8, worker_kv_bytes_per_block=block_bytes
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    calls = MagicMock()
+    if sweep_fails:
+        calls.sweep.side_effect = RuntimeError("sweep failed")
+    for name in ("SharedOffloadRegion", "CPUOffloadingWorker", "LocalCPUEndpoint"):
+        monkeypatch.setattr(cpu_spec_module, name, MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "_reclaim_orphaned_regions", calls.sweep)
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", calls.check)
+    monkeypatch.setattr(spec, "_shared_region_barrier", calls.barrier)
+    _patch_local_rank(monkeypatch, 0)
+
+    if sweep_fails:
+        with pytest.raises(RuntimeError, match="sweep failed"):
+            spec.create_worker(MagicMock())
+    else:
+        spec.create_worker(MagicMock())
+    assert [c[0] for c in calls.mock_calls] == (
+        ["sweep", "barrier"] if sweep_fails else ["sweep", "check", "barrier"]
+    )
+
+
 def test_offloading_spec_has_replicated_layout_default():
     spec = SingleArgExternalOffloadingSpec(make_offloading_config())
     assert spec.replicated_layout is False

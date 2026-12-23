@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
+    _reclaim_orphaned_regions,
 )
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
@@ -367,6 +368,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
                 # Every rank checks its node's aggregate before any pre-faults.
                 try:
+                    _reclaim_orphaned_regions()
                     check_shm_free_space(
                         self.num_chunks
                         * row_bytes
