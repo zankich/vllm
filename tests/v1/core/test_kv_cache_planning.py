@@ -25,6 +25,7 @@ from tests.v1.core.utils import (
     new_mla_spec,
     new_sliding_window_layer,
     plan_kv_cache,
+    qfn_hisparse_stage,
     qsa_hisparse_stage,
     sliding_window_layer,
     uniform_spec,
@@ -359,6 +360,140 @@ def test_hisparse_stage_without_host_layers_raises(monkeypatch):
             "model.layers.3.linear_attn, has no HiSparse host layers."
         ),
     ):
+        plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
+
+
+def test_hisparse_groups_span_both_pipeline_stages(monkeypatch):
+    """A QSA model of 48 layers with indexers and linear attention, split 0-25 and
+    26-47 plus the draft layer, keeps a layer of every HiSparse device pool group
+    on both stages. Packing the hot and device groups in layer order lands one
+    group wholly on a stage, leaving the other stage with a group it holds no
+    layers of."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    # Host layers and their indexers on every 4th layer, linear attention on the
+    # rest.
+    host_layers = [index for index in range(48) if index % 4 == 3]
+    mamba = [index for index in range(48) if index % 4 != 3]
+    stage_layers = [
+        (host_layers[:6], mamba[:20], None),  # layers 0-25
+        (host_layers[6:], mamba[20:], 48),  # layers 26-47 and the draft layer
+    ]
+    workers = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for stage_host_layers, mamba_layers, mtp_layer in stage_layers
+        for layers in qfn_hisparse_stage(stage_host_layers, mamba_layers, mtp_layer)
+    ]
+
+    scheduler_config, configs = plan_kv_cache(vllm_config, workers, [2**30] * 4)
+
+    def group_count(manager_cls: type) -> int:
+        return sum(
+            issubclass(group.manager_cls, manager_cls)
+            for group in configs[0].kv_cache_groups
+        )
+
+    # 13 host layers of 2048 B against the 18432 B hot group page limit: two
+    # groups, so a placement that collapsed them to one would be visible here.
+    assert group_count(HiSparseHotManager) == 2
+    assert group_count(HiSparseDeviceManager) == 2
+    stage_names = [set(worker) for worker in workers[::2]]
+    for group in scheduler_config.global_kv_cache_groups:
+        if not group.host_resident:
+            for names in stage_names:
+                assert set(group.layer_names) & names
+    # One host block is the whole model's KV, 13 x 16 tokens x 2 heads x K/V x
+    # 32 dimensions x 2 bytes = 53248 B, so the 1 MiB pool holds 19 of them.
+    assert [c.hisparse_host_num_blocks for c in configs] == [19] * 4
+    assert scheduler_config.hisparse_host_num_blocks == 19
+
+
+@pytest.mark.parametrize(
+    "unit_layers,group_layers",
+    [
+        ([3, 2, 3, 2], [[0, 1, 2, 8, 9], [3, 4, 5, 6, 7]]),
+        ([2, 2, 2, 2], [[0, 1, 4, 5], [2, 3, 6, 7]]),
+        ([2, 2, 6, 2, 2], [[0, 1, 10, 11], [2, 3, 12, 13], [4, 5, 6, 7, 8, 9]]),
+    ],
+    ids=["unequal-units", "equal-units", "oversize-unit"],
+)
+def test_hisparse_hot_groups_hold_units_in_fewest_groups(
+    monkeypatch, unit_layers, group_layers
+):
+    """Index-group units of 2048 B host pages, a leader and its followers, fill
+    the 10240 B linear-attention page. Each unit in layer order joins the group
+    holding the fewest bytes, over the fewest groups for which that placement
+    fits within the larger of the page and the largest unit, so equal units
+    alternate between the groups and a unit larger than the page sits alone.
+    The layout stays unresolved, so the page is not widened to the pool block a
+    resolved layout would give the oversize unit."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=1,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    vllm_config.cache_config.kv_cache_layout = None
+    leaders = [sum(unit_layers[:unit]) for unit in range(len(unit_layers))]
+    num_layers = sum(unit_layers)
+    layer_configs, _ = qsa_hisparse_stage(
+        list(range(num_layers)), leaders, [num_layers], mamba_state_size=2560
+    )
+    for index in set(range(num_layers)) - set(leaders):
+        name = f"model.layers.{index}.self_attn"
+        spec = layer_configs[name].spec
+        assert isinstance(spec, AttentionSpec)
+        layer_configs[name] = replace(
+            layer_configs[name], spec=replace(spec, is_index_group_leader=False)
+        )
+
+    groups = get_hisparse_kv_cache_groups(vllm_config, layer_configs) or []
+
+    assert [
+        group.layer_names for group in groups if group.manager_cls is HiSparseHotManager
+    ] == [
+        [f"model.layers.{index}.self_attn.hisparse_hot" for index in layers]
+        for layers in group_layers
+    ]
+
+
+def test_hisparse_pp_stages_with_different_gpu_block_sizes_raise(monkeypatch):
+    """Grouping the whole model's layers rejects pipeline stages that resolved
+    different HiSparse GPU block sizes."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    layer_configs = [
+        *qsa_hisparse_stage([0, 1], block_size=16),
+        *qsa_hisparse_stage([2, 3], block_size=32),
+    ]
+
+    with pytest.raises(ValueError, match="one resolved GPU block size"):
         plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
 
 

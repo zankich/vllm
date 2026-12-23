@@ -11,7 +11,16 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.core.utils import (
+    hisparse_pp_vllm_config,
+    plan_kv_cache,
+    qsa_hisparse_stage,
+    with_hisparse_derived_layers,
+)
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_worker_offload_region,
+    make_kv_cache_group,
+)
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_request,
@@ -50,7 +59,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -2610,6 +2621,87 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     )
     assert scheduler.connector is not None
     assert scheduler.connector.has_unordered_loads is expected
+
+
+def hisparse_offloading_config(file_tier_dir: str) -> KVTransferConfig:
+    """A production-like connector: HiSparse over its host pool, and the
+    OffloadingConnector saving the CPU tier and a file tier below it, both
+    `kv_both`, under a `kv_both` MultiConnector that recomputes a failed load."""
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"host_pool_gib": 1 / 1024},
+                },
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "spec_name": "TieringOffloadingSpec",
+                        "cpu_bytes_to_use": 4 << 30,
+                        "secondary_tiers": [{"type": "fs", "root_dir": file_tier_dir}],
+                    },
+                },
+            ]
+        },
+    )
+
+
+def test_production_multiconnector_keeps_pp_deferrals(tmp_path, monkeypatch):
+    """Under pipeline parallelism a step can still be writing a freed request's
+    blocks while a consumer connector loads into them, so the Scheduler defers
+    those frees, and for a HiSparse engine also the loads that wait on them: a
+    released host page keeps being read until the pool reuses it. Both deferrals
+    have to survive the MultiConnector wrapping.
+    """
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    vllm_config = hisparse_pp_vllm_config(
+        max_model_len=128,
+        host_pool_gib=1 / 1024,
+        pipeline_parallel_size=2,
+        tensor_parallel_size=2,
+        index_topk=128,
+    )
+    vllm_config.kv_transfer_config = hisparse_offloading_config(str(tmp_path))
+    layer_configs = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for layers in qsa_hisparse_stage([0, 1]) + qsa_hisparse_stage([2, 3, 4])
+    ]
+    kv_cache_config, _ = plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
+    # HiSparseConnector is built only for a config that carries the host pool.
+    assert kv_cache_config.hisparse_host_num_blocks == 51
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    # The scheduler joins the CPU tier's region, which a worker maps first.
+    _, (_, offloading_config) = MultiConnector._get_connector_classes_and_configs(
+        vllm_config
+    )
+    worker_region = create_worker_offload_region(offloading_config, kv_cache_config)
+    try:
+        scheduler = create_scheduler(
+            vllm_config,
+            kv_cache_config=kv_cache_config,
+            hash_block_size=hash_block_size,
+            scheduler_block_size=scheduler_block_size,
+        )
+        try:
+            assert isinstance(scheduler.connector, MultiConnector)
+            assert scheduler.defer_block_free
+            assert scheduler.defer_async_loads
+        finally:
+            scheduler.shutdown()
+    finally:
+        worker_region.cleanup()
 
 
 @pytest.mark.skipif(
