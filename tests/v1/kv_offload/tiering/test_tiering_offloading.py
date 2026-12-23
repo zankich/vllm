@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -34,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload import integrity
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -4370,7 +4372,40 @@ def test_primary_tier_without_a_mapped_region_does_not_arm_checksums():
     """An empty view would hash the key alone and verify anything."""
     manager = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=None)
     assert manager._integrity is None
+    assert manager._checksum_pool is None
     assert manager.verify_stored_slot(to_keys([1])[0], b"payload") is None
+
+
+def test_primary_tier_shutdown_waits_for_a_hash_in_flight(monkeypatch):
+    """The slot view stays valid until the pool thread reading it is done."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=4, mmap_region=_mock_mmap_region(4)
+    )
+    key = to_keys([1])[0]
+    assert primary.prepare_write([key], {}, _CTX) is not None
+    primary.complete_write([key], {}, _CTX)
+
+    hashing, resume = threading.Event(), threading.Event()
+    real = integrity._sha256
+
+    def gated(data):
+        hashing.set()
+        assert resume.wait(10)
+        return real(data)
+
+    monkeypatch.setattr(integrity, "_sha256", gated)
+    with ThreadPoolExecutor() as callers:
+        verdict = callers.submit(
+            primary.verify_stored_slot, key, primary.get_kv_memoryview().cast("B")[:16]
+        )
+        assert hashing.wait(10)
+        stopped = callers.submit(primary.shutdown)
+        assert wait([stopped], timeout=0.5).not_done
+        assert primary._kv_bytes is not None
+        resume.set()
+        assert verdict.result(10) is True
+        stopped.result(10)
+    assert primary._kv_bytes is None
 
 
 def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
