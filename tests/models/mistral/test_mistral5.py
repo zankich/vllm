@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.kernels.triton_compile import SM86_SHARED_MEMORY_BYTES, compile_launches
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
@@ -34,6 +35,7 @@ from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     get_mistral5_mtp_config,
 )
+from vllm.triton_utils import HAS_TRITON
 
 MISTRAL5_FLASH_PATTERN = (
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM"
@@ -1110,6 +1112,58 @@ def test_mistral5_indexer_q_quant_matches_torch_e4m3():
     assert (q_fp8[:, heads:].view(torch.uint8) == 0).all()
     assert torch.equal(weights_out[:, :heads], weights.float() * scale * 0.125)
     assert (weights_out[:, heads:] == 0).all()
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
+def test_mistral5_soft_fp8_kernels_compile_and_fit_sm86(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Without a native FP8 type, the FP8 row writer and the final and split
+    attention kernels compile for SM86 and stay within its shared memory."""
+    from vllm.models.mistral.mistral5.nvidia import e4m3
+    from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
+        write_fp8_rows,
+    )
+    from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
+        triton_sparse_mqa_fp8_fwd,
+    )
+
+    monkeypatch.setattr(
+        e4m3,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True, has_device_capability=lambda cap: cap <= 86
+        ),
+    )
+    tokens, topk = 2, 2048
+    rows = torch.zeros(tokens, 256, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 16, 528, dtype=torch.uint8)
+    slots = torch.arange(tokens)
+    indices = torch.zeros(tokens, 1, topk, dtype=torch.int32)
+    lengths = torch.full((tokens,), topk, dtype=torch.int32)
+    with compile_launches(86) as kernels:
+        write_fp8_rows(rows, rows, cache, slots)
+        for heads in (16, 32, 64):
+            q = torch.zeros(tokens, heads, 256, dtype=torch.bfloat16)
+            for splits in (1, 16):
+                triton_sparse_mqa_fp8_fwd(
+                    q,
+                    cache.view(16, 1, 528),
+                    indices,
+                    1.0,
+                    topk_length=lengths,
+                    num_splits=splits,
+                )
+    attention = [
+        "_sparse_mqa_fp8_final_kernel",
+        "_sparse_mqa_fp8_split_kernel",
+        "_sparse_mqa_merge_kernel",
+    ]
+    assert [kernel.metadata.name for kernel in kernels] == (
+        ["_write_fp8_rows_kernel"] + attention * 3
+    )
+    for kernel in kernels:
+        assert kernel.metadata.shared <= SM86_SHARED_MEMORY_BYTES
 
 
 @pytest.mark.skipif(
