@@ -3464,6 +3464,153 @@ class TestTieringOffloadingManager:
         assert ctx.req_id not in self.manager._req_state
         assert not self.manager.has_pending_work()
 
+    def _corrupt_slot(self, key: OffloadKey) -> None:
+        chunk = self.primary_tier._policy.get(key)
+        assert chunk is not None
+        np.asarray(self.primary_tier.get_kv_memoryview())[chunk.chunk_id] ^= 1
+
+    def _assert_unreferenced(self, keys: Iterable[OffloadKey]) -> None:
+        for key in keys:
+            assert self.primary_tier.is_evictable(key)
+
+    @pytest.mark.parametrize("promoting", [False, True])
+    def test_store_cascade_drops_a_key_corrupted_since_its_store(
+        self, manager_setup, monkeypatch, promoting
+    ):
+        """A slot whose bytes change right after its store costs a miss: the
+        step completes, the other keys cascade, and nothing holds the request.
+        A promotion of the key already in flight for another request makes it
+        pending instead of missing."""
+        good, corrupt, last = keys = to_keys(range(3))
+        waiter = ReqContext(req_id="waiter")
+        self._start_request()
+        self._start_request(waiter)
+        if promoting:
+            self.secondary_tier1.chunks[corrupt] = True
+            self._commit_promotion([corrupt], waiter)
+        assert self.manager.prepare_store(
+            keys, [16, 32, 48], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        complete_store = self.primary_tier.complete_store
+
+        def corrupting_store(*args, **kwargs):
+            dropped = complete_store(*args, **kwargs)
+            self._corrupt_slot(corrupt)
+            return dropped
+
+        monkeypatch.setattr(self.primary_tier, "complete_store", corrupting_store)
+        submitted = MagicMock(wraps=self.secondary_tier1.submit_store)
+        monkeypatch.setattr(self.secondary_tier1, "submit_store", submitted)
+        transfer = CompletedTransfer(
+            keys=keys,
+            positions=[16, 32, 48],
+            req_context=_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
+        )
+        self.manager.on_step_end(StepEndContext(transfers=[transfer]))
+
+        assert [list(call.args[0].keys) for call in submitted.call_args_list] == [
+            [good, last]
+        ]
+        assert self.secondary_tier2.chunks.keys() == {good, last}
+        assert self.primary_tier.lookup(corrupt, _CTX) is LookupResult.MISS
+        assert self.manager.lookup(corrupt, _CTX) is (
+            LookupResult.HIT_PENDING if promoting else LookupResult.MISS
+        )
+
+        self.manager.on_request_finished(_CTX)
+        assert _CTX.req_id not in self.manager._req_state
+        for _ in range(2):
+            self._simulate_on_schedule_end()
+        self._assert_unreferenced([good, last])
+        assert not self.manager.has_pending_work()
+        if promoting:
+            assert self.manager.lookup(corrupt, waiter) is LookupResult.HIT
+
+    def test_request_level_cascade_drops_a_corrupt_resident_key(
+        self, manager_setup, monkeypatch
+    ):
+        good, corrupt, last = keys = to_keys(range(3))
+        writer_ctx = self._start_in_flight_primary_write(keys)
+        self.manager.complete_store(
+            keys, [16, 32, 48], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self._simulate_on_schedule_end()
+        self._corrupt_slot(corrupt)
+
+        ctx = self._make_request_level_request(monkeypatch, "req_cascade")
+        assert self.manager.prepare_store(
+            keys, [16, 32, 48], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        assert self._cascaded_keys_for(ctx.req_id) == [{good, last}]
+        assert self.primary_tier.lookup(corrupt, ctx) is LookupResult.MISS
+
+    def test_deferred_cascade_drops_a_key_corrupted_since_its_lookup(
+        self, manager_setup, monkeypatch
+    ):
+        """A finished request keeps no checksum verdicts, so its parked cascade
+        verifies a key once to find it readable and again to claim it. A
+        mismatch in between drops the key and still finalizes the request."""
+        good, corrupt, last = keys = to_keys(range(3))
+        writer_ctx = self._start_in_flight_primary_write(keys)
+        ctx = self._make_request_level_request(monkeypatch, "req_cascade")
+        assert self.manager.prepare_store(
+            keys, [16, 32, 48], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self.manager.on_request_finished(ctx)
+        # The write lands a step later, so the writer's own cascade is polled,
+        # and its references dropped, before the parked one runs.
+        self._simulate_on_schedule_end()
+        self.manager.complete_store(
+            keys, [16, 32, 48], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        lookup = self.primary_tier.lookup
+        lookups = 0
+
+        def corrupting_lookup(key, req_context, **kwargs):
+            nonlocal lookups
+            result = lookup(key, req_context, **kwargs)
+            if key == corrupt and req_context.req_id == ctx.req_id:
+                lookups += 1
+                if lookups == 1:
+                    assert result is LookupResult.HIT
+                    self._corrupt_slot(corrupt)
+            return result
+
+        monkeypatch.setattr(self.primary_tier, "lookup", corrupting_lookup)
+        self._simulate_on_schedule_end()
+
+        assert self._cascaded_keys_for(ctx.req_id) == [{good, last}]
+        assert self.primary_tier.lookup(corrupt, ctx) is LookupResult.MISS
+        assert ctx.req_id not in self.manager._req_state
+        self._simulate_on_schedule_end()
+        self._assert_unreferenced([good, last])
+        assert not self.manager.has_pending_work()
+
+    def test_commit_promotes_the_secondary_copy_of_a_corrupt_chunk(self, manager_setup):
+        """A resident chunk that fails its checksum is served from its
+        secondary copy instead of refusing the commit."""
+        [chunk] = to_keys([60])
+        writer_ctx = self._start_in_flight_primary_write([chunk])
+        self.manager.complete_store(
+            [chunk], [16], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self._simulate_on_schedule_end()
+        self._corrupt_slot(chunk)
+
+        self._start_request()
+        committed = self.manager.commit_hits([chunk], [16], _CTX)
+        assert committed is not None and not committed.readable
+        assert chunk in self.manager._inflight_promotion_keys
+
+        for _ in range(2):
+            self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits([chunk], [16], _CTX)
+        assert committed is not None and committed.readable
+
     def test_reset_cache_clears_orchestrator_state(self, manager_setup, monkeypatch):
         """reset_cache wipes every kind of orchestrator state and resets
         primary tier; pending submissions are dropped without being sent
