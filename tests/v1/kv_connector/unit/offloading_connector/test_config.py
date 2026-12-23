@@ -514,7 +514,9 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_hisparse_offloads_only_indexer_group():
+def test_hisparse_offloads_every_device_prefix_group():
+    """HiSparse owns only the host-resident group; a prefix hit also needs the
+    device-only groups (indexer, Mamba state), so all of them are offloaded."""
     host = make_kv_cache_group(
         ["source"],
         _full_attention_spec(),
@@ -528,7 +530,7 @@ def test_hisparse_offloads_only_indexer_group():
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[host, indexer],
+        kv_cache_groups=[host, indexer, _mamba_group(["mamba"])],
         hisparse_host_num_blocks=4,
     )
     config = _make_vllm_config()
@@ -541,8 +543,11 @@ def test_hisparse_offloads_only_indexer_group():
 
     assert [
         (group.group_id, group.layer_names) for group in offloading_config.groups
-    ] == [(1, ("indexer",))]
-    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
+    ] == [(1, ("indexer",)), (2, ("mamba",))]
+    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [
+        1,
+        2,
+    ]
 
 
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
@@ -572,6 +577,37 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     # 37 host blocks of 16 tokens fit in 10 indexer blocks of 64 tokens; an
     # explicit KV transfer config must size the tier itself.
     assert offloading_config.default_num_blocks == expected
+
+
+def test_hisparse_tier_default_with_mixed_block_sizes():
+    """With device groups of 64 and 16 tokens per block, the default tier size
+    counts blocks of the larger one."""
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["source"], _mla_spec(), host_resident=True),
+                make_kv_cache_group(
+                    ["indexer"],
+                    _mla_spec(block_size=64, head_size=128),
+                    role=KVCacheGroupRole.HISPARSE_INDEXER,
+                ),
+                _mamba_group(["mamba"]),
+            ],
+            hisparse_host_num_blocks=37,
+        )
+    )
+    config = _make_vllm_config()
+    config.attention_config.hisparse_config.auto_total_host_mem_gib = 64
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    assert [
+        (group.group_id, group.tokens_per_block) for group in offloading_config.groups
+    ] == [(1, 64), (2, 16)]
+    # 37 host blocks of 16 tokens fit in 10 blocks of 64 tokens.
+    assert offloading_config.default_num_blocks == 10
 
 
 def test_hisparse_indexer_tier_is_single_copy_under_tp():

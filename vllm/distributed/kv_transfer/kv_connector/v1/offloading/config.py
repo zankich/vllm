@@ -60,10 +60,14 @@ def validate_extra_config(config: OffloadingConfig) -> None:
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
         return kv_cache_config.prefix_cacheable_group_ids
+    # HiSparse owns only the host-resident group. A prefix hit also needs the
+    # indexer and every other device-only prefix group (e.g. Mamba state).
+    prefix_cacheable = set(kv_cache_config.prefix_cacheable_group_ids)
     return tuple(
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
+        or (group_id in prefix_cacheable and not group.host_resident)
     )
 
 
