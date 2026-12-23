@@ -342,6 +342,7 @@ class RequestRunner:
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
         enable_prefix_caching: bool = True,
+        kv_load_failure_policy: str = "fail",
     ):
         assert blocks_per_chunk == 1 or all(
             group.block_size == block_size for group in kv_cache_groups or ()
@@ -389,6 +390,7 @@ class RequestRunner:
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
             kv_connector_extra_config=extra_config,
+            kv_load_failure_policy=kv_load_failure_policy,
         )
         vllm_config.num_hash_lookahead_tokens = (
             vllm_config._resolve_num_hash_lookahead_tokens()
@@ -864,6 +866,7 @@ def request_runner():
         retention_interval=None,
         speculative_config=None,
         enable_prefix_caching=True,
+        kv_load_failure_policy="fail",
     ):
         runner = RequestRunner(
             block_size=block_size,
@@ -876,6 +879,7 @@ def request_runner():
             retention_interval=retention_interval,
             speculative_config=speculative_config,
             enable_prefix_caching=enable_prefix_caching,
+            kv_load_failure_policy=kv_load_failure_policy,
         )
         runners.append(runner)
         return runner
