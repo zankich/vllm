@@ -29,7 +29,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionBackend,
+    TritonAttentionImpl,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -37,13 +40,20 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+_FP8_DTYPES = ["fp8", "fp8_e4m3", "fp8_e5m2"]
+
+
+def _platform(sm: int):
+    platform = MagicMock()
+    platform.is_cuda.return_value = True
+    platform.is_xpu.return_value = platform.is_rocm.return_value = False
+    platform.has_device_capability.side_effect = lambda cap: sm >= cap
+    platform.fp8_dtype.return_value = torch.float8_e4m3fn
+    return patch("vllm.v1.attention.backends.triton_attn.current_platform", platform)
+
 
 def _triton_spec(sm: int) -> AttentionSpec:
     """An fp8 layer's spec from the Triton backend on compute capability `sm`."""
-    platform = MagicMock()
-    platform.is_cuda.return_value = True
-    platform.has_device_capability.side_effect = lambda cap: sm >= cap
-    platform.fp8_dtype.return_value = torch.float8_e4m3fn
     spec = AttentionSpec(
         block_size=16,
         num_kv_heads=1,
@@ -51,8 +61,21 @@ def _triton_spec(sm: int) -> AttentionSpec:
         dtype=torch.uint8,
         kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
     )
-    with patch("vllm.v1.attention.backends.triton_attn.current_platform", platform):
+    with _platform(sm):
         return TritonAttentionBackend.customize_spec(spec)
+
+
+def _stored_dtype(sm: int, cache_dtype: str) -> torch.dtype:
+    with _platform(sm):
+        return TritonAttentionImpl(
+            num_heads=1,
+            head_size=8,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=cache_dtype,
+        ).fp8_dtype
 
 
 def _kv_cache_config(*specs: AttentionSpec) -> KVCacheConfig:
@@ -76,14 +99,18 @@ def _nixl_hash(sm: int, cache_dtype: str) -> str:
     )
 
 
-@pytest.mark.parametrize("cache_dtype", ["fp8", "fp8_e4m3"])
-def test_nixl_hash_names_the_stored_fp8_format(cache_dtype):
-    assert _nixl_hash(86, cache_dtype) != _nixl_hash(90, cache_dtype)
-    # Both store e5m2.
-    assert _nixl_hash(86, cache_dtype) == _nixl_hash(90, "fp8_e5m2")
-    # Unchanged where the configured format is the stored one.
-    assert _nixl_hash(90, cache_dtype) == compute_nixl_compatibility_hash(
-        create_vllm_config(cache_dtype=cache_dtype), "TRITON_ATTN"
+@pytest.mark.parametrize("new_dtype", _FP8_DTYPES)
+@pytest.mark.parametrize("old_dtype", _FP8_DTYPES)
+def test_nixl_hash_names_the_stored_fp8_format(old_dtype, new_dtype):
+    # SM89+ stores e4m3 even when fp8_e5m2 is configured.
+    assert _stored_dtype(86, old_dtype) == torch.float8_e5m2
+    assert _stored_dtype(90, new_dtype) == torch.float8_e4m3fn
+    assert _nixl_hash(86, old_dtype) != _nixl_hash(90, new_dtype)
+    # SM86 stores one format for every name.
+    assert _nixl_hash(86, old_dtype) == _nixl_hash(86, new_dtype)
+    # SM89+ keeps the configured name.
+    assert _nixl_hash(90, new_dtype) == compute_nixl_compatibility_hash(
+        create_vllm_config(cache_dtype=new_dtype), "TRITON_ATTN"
     )
 
 
@@ -100,7 +127,7 @@ def test_nixl_speculative_factor_names_the_stored_fp8_format():
             "TRITON_ATTN",
             kv_cache_config=_kv_cache_config(_triton_spec(86)),
         )
-    assert factors["speculative_config"]["kv_cache_dtype"] == "fp8_e5m2"
+    assert factors["speculative_config"]["kv_cache_dtype"] == "fp8_stored_as_e5m2"
 
 
 _FP16_SPEC = AttentionSpec(
@@ -118,15 +145,16 @@ _MLA_SPEC = MLAAttentionSpec(
 @pytest.mark.parametrize(
     ("sm", "cache_dtype", "other_specs", "expected"),
     [
-        (86, "fp8", (), "fp8_e5m2"),
-        (86, "fp8_e4m3", (), "fp8_e5m2"),
-        (86, "fp8_e5m2", (), "fp8_e5m2"),
+        (86, "fp8", (), "fp8_stored_as_e5m2"),
+        (86, "fp8_e4m3", (), "fp8_stored_as_e5m2"),
+        (86, "fp8_e5m2", (), "fp8_stored_as_e5m2"),
         (90, "fp8", (), "fp8"),
         (90, "fp8_e4m3", (), "fp8_e4m3"),
+        (90, "fp8_e5m2", (), "fp8_e5m2"),
         # A draft model can hold fp8 next to a target of another dtype.
-        (86, "float16", (_FP16_SPEC,), "float16+fp8_e5m2"),
+        (86, "float16", (_FP16_SPEC,), "float16+fp8_stored_as_e5m2"),
         (90, "float16", (_FP16_SPEC,), "float16"),
-        (86, "fp8", (_MLA_SPEC,), "fp8_ds_mla+fp8_e5m2"),
+        (86, "fp8", (_MLA_SPEC,), "fp8_ds_mla+fp8_stored_as_e5m2"),
         (90, "fp8", (_MLA_SPEC,), "fp8_ds_mla"),
     ],
 )
@@ -146,8 +174,8 @@ def test_stored_dtype_is_the_same_on_every_pipeline_stage():
     whole = _kv_cache_config(_FP16_SPEC, _triton_spec(86))
     stage = _kv_cache_config()
     stage.kv_cache_groups = [g.for_layers({"layer0"}) for g in whole.kv_cache_groups]
-    assert whole.stored_cache_dtype("float16") == "float16+fp8_e5m2"
-    assert stage.stored_cache_dtype("float16") == "float16+fp8_e5m2"
+    assert whole.stored_cache_dtype("float16") == "float16+fp8_stored_as_e5m2"
+    assert stage.stored_cache_dtype("float16") == "float16+fp8_stored_as_e5m2"
 
 
 def test_mooncake_identities_name_the_stored_fp8_format():

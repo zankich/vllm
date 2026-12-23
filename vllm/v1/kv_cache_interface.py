@@ -1034,9 +1034,11 @@ class KVCacheConfig:
             for spec in group.global_kv_cache_specs.values()
         ):
             return cache_dtype
+        # Not a configurable name: a backend may store e4m3 under fp8_e5m2.
+        stored = "fp8_stored_as_e5m2"
         if cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
-            return "fp8_e5m2"
-        return f"{cache_dtype}+fp8_e5m2"
+            return stored
+        return f"{cache_dtype}+{stored}"
 
     @property
     def max_stage_bytes_per_block(self) -> int:

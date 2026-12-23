@@ -284,6 +284,32 @@ def test_triton_backend_keeps_default_dtype_on_sm89_plus():
         )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize(
+    ("cap", "stored"), [(86, torch.float8_e5m2), (90, torch.float8_e4m3fn)]
+)
+def test_stored_fp8_format_follows_the_capability(cap, kv_cache_dtype, stored):
+    """The cache is written and read in the format the device compiles, whichever
+    fp8 format is configured."""
+    from vllm.v1.attention.ops import triton_reshape_and_cache_flash as store
+
+    capture = _KernelCapture()
+    cache = torch.zeros(1, 16, 1, 8, dtype=torch.uint8)
+    kv = torch.zeros(4, 1, 8, dtype=torch.bfloat16)
+    with (
+        patch.object(store, "current_platform", _FakePlatform(cap)),
+        patch.object(store, "reshape_and_cache_kernel_flash", capture),
+        patch.object(torch.cuda, "get_device_capability", return_value=(cap // 10, 0)),
+    ):
+        store.triton_reshape_and_cache_flash(
+            kv, kv, cache, cache.clone(), torch.arange(4), kv_cache_dtype, None, None
+        )
+    assert capture.kwargs is not None
+    assert capture.kwargs["key_cache_ptr"].dtype == stored
+    assert capture.kwargs["value_cache_ptr"].dtype == stored
+    assert _construct_impl(kv_cache_dtype, cap=cap).fp8_dtype == stored
+
+
 @pytest.mark.parametrize(
     ("cap", "kv_cache_dtype", "stored"),
     [
