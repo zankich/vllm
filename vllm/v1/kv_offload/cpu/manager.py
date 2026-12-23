@@ -21,6 +21,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadingManager,
     OffloadKey,
+    OffloadKeyVanishedError,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
@@ -516,11 +517,22 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         record_access: bool,
     ) -> LoadStoreSpec:
+        # A cache reset drops the commit pins with the cache, so a key can be
+        # gone, or pending again under a new store. Signal it before taking any
+        # reference, so the caller can fail the load as a whole.
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or not chunk.is_ready:
+                logger.warning(
+                    "CPU offload tier: key %.16s vanished before its load; "
+                    "failing the load",
+                    key.hex(),
+                )
+                raise OffloadKeyVanishedError(key)
         chunks = []
         for key in keys:
             chunk = self._policy.get(key)
-            assert chunk is not None, f"Chunk {key!r} not found in cache"
-            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
+            assert chunk is not None
             if record_access:
                 self._mark_demand(chunk, monotonic())
             self._pin(key, chunk)
