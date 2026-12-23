@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -35,6 +36,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StoreTrigger,
 )
+from vllm.v1.kv_offload.config import OffloadingRowGroup, OffloadingRowLayout
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
@@ -51,6 +53,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.p2p import manager as manager_module
+from vllm.v1.kv_offload.tiering.p2p.data.base import DataTransport
 from vllm.v1.kv_offload.tiering.p2p.manager import (
     _RECONNECT_MAX_BACKOFF_S,
     _RETAINED_HOLD_CAP_S,
@@ -226,6 +229,35 @@ def _init_offloading_spec() -> SimpleNamespace:
         async_init=False,
         blocks_per_chunk=1,
     )
+
+
+def test_row_layout_is_part_of_the_peer_fingerprint(monkeypatch):
+    """Peers refuse a fingerprint that differs, so a peer that lays its rows out
+    differently, or records no row layout, is not read."""
+    fingerprints = []
+    monkeypatch.setattr(
+        manager_module,
+        "NixlTransport",
+        lambda *a, config_fields, **k: fingerprints.append(
+            DataTransport._compute_fingerprint(config_fields)
+        ),
+    )
+    monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
+    for row_layout in (
+        None,
+        OffloadingRowLayout("v1", ((OffloadingRowGroup(1, (("a", 8),)),),)),
+        OffloadingRowLayout("v1", ((OffloadingRowGroup(2, (("a", 8),)),),)),
+    ):
+        spec = SimpleNamespace(
+            config=replace(make_offloading_config(), row_layout=row_layout),
+            async_init=False,
+            blocks_per_chunk=1,
+        )
+        P2PSecondaryTierManager(
+            offloading_spec=spec, parent_ctx=_parent_ctx(memoryview(bytearray(16)))
+        )
+    assert all(fingerprints)
+    assert len(set(fingerprints)) == 3
 
 
 # ---------------------------------------------------------------------------
