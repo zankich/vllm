@@ -65,6 +65,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -703,6 +704,7 @@ def test_hisparse_groups_overlay_one_cpu_chunk_row(hisparse: bool):
             group.page_size_bytes for group in kv_cache_config.kv_cache_groups
         )
     assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
+    assert (worker.row_layout is not None) == hisparse
 
 
 def _plan_hisparse_stages(
@@ -790,6 +792,104 @@ def test_hisparse_offload_row_holds_one_group_block(monkeypatch, num_stages: int
         configs[0].pipeline_stages = ()
         stageless = build_offloading_config(vllm_config, configs[0])
         assert stageless.worker_kv_bytes_per_block == indexer_block
+
+
+def _storage_directory(offloading_config: OffloadingConfig) -> tuple[str, dict]:
+    """The offloading directory, and its hashed fields besides the row layout."""
+    mapper = FileMapper.from_offloading_spec(
+        "/cache", MockOffloadingSpec(offloading_config), parallel_agnostic=True
+    )
+    fields = mapper.get_run_config()
+    fields.pop("row_layout", None)
+    return mapper.base_path, fields
+
+
+def test_hisparse_row_layout_is_the_same_on_every_process(monkeypatch):
+    """The storage directory is named after the row layout, so the scheduler and
+    the workers of both stages must derive the same one, with the groups a stage
+    holds no layer of."""
+    vllm_config, configs = _plan_hisparse_stages(monkeypatch, 2, qfn_hisparse_workers)
+    row_layouts = [build_offloading_config(vllm_config, c).row_layout for c in configs]
+
+    assert len(row_layouts) == 5
+    assert all(row_layout == row_layouts[0] for row_layout in row_layouts)
+    assert row_layouts[0] is not None
+    stage_0, stage_1 = row_layouts[0].stages
+    assert [g.group_id for g in stage_0] == [g.group_id for g in stage_1]
+    for stage, layers in (stage_0, range(3, 24, 4)), (stage_1, range(27, 48, 4)):
+        indexer, *states = stage
+        assert indexer.layer_pages == tuple(
+            (f"model.layers.{i}.self_attn.indexer", 128) for i in layers
+        )
+        assert {len(state.layer_pages) for state in states} == {0, 1}
+
+
+def test_hisparse_stage_split_names_the_storage_directory(monkeypatch):
+    """Moving layers between stages can keep the row width and every group while
+    a layer's bytes move to another rank, so the splits must not share files."""
+
+    def scheduler_config(split: list[list[int]]) -> OffloadingConfig:
+        vllm_config, configs = _plan_hisparse_stages(
+            monkeypatch,
+            2,
+            lambda vllm_config: [
+                with_hisparse_derived_layers(vllm_config, layers)
+                for hosts in split
+                for layers in qsa_hisparse_stage(hosts)
+            ],
+        )
+        return build_offloading_config(vllm_config, configs[-1])
+
+    first = scheduler_config([[0], [1, 2, 3]])
+    again = scheduler_config([[0], [1, 2, 3]])
+    moved = scheduler_config([[0, 1, 2], [3]])
+
+    assert first.worker_kv_bytes_per_block == moved.worker_kv_bytes_per_block
+    (path, fields), (moved_path, moved_fields) = map(_storage_directory, (first, moved))
+    assert fields == moved_fields
+    assert path != moved_path
+    assert path == _storage_directory(again)[0]
+
+
+def test_hisparse_group_ids_name_the_storage_directory():
+    """Files are named by group ID. A device-only group ahead of the Mamba group
+    is not offloaded itself but moves the Mamba group's ID."""
+
+    def offloading_config(num_device_groups: int) -> OffloadingConfig:
+        device_groups = [
+            make_kv_cache_group(
+                [f"source{i}{HISPARSE_DEVICE_SUFFIX}"],
+                HiSparsePageSpec(block_size=16, page_size=_MLA_PAGE),
+                manager_cls=HiSparseDeviceManager,
+            )
+            for i in range(num_device_groups)
+        ]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["source"], _mla_spec(), host_resident=True),
+                make_kv_cache_group(
+                    ["indexer"], _mla_spec(), role=KVCacheGroupRole.HISPARSE_INDEXER
+                ),
+                *device_groups,
+                _mamba_group(["mamba"]),
+            ],
+            hisparse_host_num_blocks=4,
+        )
+        config = _make_vllm_config()
+        config.cache_config.kv_cache_layout = "BLNHC"
+        return build_offloading_config(config, as_single_stage(kv_cache_config))
+
+    one, two = offloading_config(1), offloading_config(2)
+
+    assert [[group.group_id for group in c.groups] for c in (one, two)] == [
+        [1, 3],
+        [1, 4],
+    ]
+    (path, fields), (moved_path, moved_fields) = map(_storage_directory, (one, two))
+    assert fields == moved_fields
+    assert path != moved_path
 
 
 def test_zero_blocks_skips_tensor_layout_validation():

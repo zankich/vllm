@@ -1405,9 +1405,11 @@ def test_hisparse_canonical_layout_keeps_layer_regions():
 
     canonical = offloading_spec.get_worker.call_args[0][0]
     refs = [ref for group_refs in canonical.group_data_refs for ref in group_refs]
-    row = build_offloading_config(
+    offloading_config = build_offloading_config(
         _make_vllm_config(extra_config={"canonical_layout": True}), kv_cache_config
-    ).worker_kv_bytes_per_block
+    )
+    assert offloading_config.row_layout is None
+    row = offloading_config.worker_kv_bytes_per_block
     assert [ref.tensor_idx for ref in refs] == [0, 1, 2]
     assert row == sum(ref.mapping.canonical_page_size_bytes for ref in refs)
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for FileMapper."""
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +15,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    OffloadingRowGroup,
+    OffloadingRowLayout,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 
@@ -63,6 +66,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         replicated_layout=kwargs.get("replicated_layout", False),
         canonical_layout=kwargs.get("canonical_layout", False),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
+        row_layout=kwargs.get("row_layout"),
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config
@@ -254,6 +258,31 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     )
     assert fm.fields["canonical_format"] == "v2-nhd"
     assert "kv_cache_layout" not in fm.fields
+
+
+def test_row_layout_is_recorded_only_when_set():
+    """The literal names pin the namespace between processes and releases."""
+    plain = make_mapper_from_offloading_spec()
+    assert "row_layout" not in plain.fields
+    assert plain.base_path == "/tmp/cache/test-model_7009c7b2fce1"
+
+    row_layout = OffloadingRowLayout(
+        "whole-blocks-v1",
+        (
+            (OffloadingRowGroup(1, (("a", 128), ("b", 128))),),
+            (OffloadingRowGroup(1, ()),),
+        ),
+    )
+    fm = make_mapper_from_offloading_spec(row_layout=row_layout)
+    assert json.loads(json.dumps(fm.fields.pop("row_layout"))) == {
+        "format": "whole-blocks-v1",
+        "stages": [
+            [{"group_id": 1, "layer_pages": [["a", 128], ["b", 128]]}],
+            [{"group_id": 1, "layer_pages": []}],
+        ],
+    }
+    assert fm.fields == plain.fields
+    assert fm.base_path == "/tmp/cache/test-model_a60ca989cbb9"
 
 
 # ---------------------------------------------------------------------------

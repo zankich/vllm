@@ -41,6 +41,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    OffloadingRowGroup,
+    OffloadingRowLayout,
 )
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -82,6 +84,7 @@ def _make_offloading_config(
     replicated_layout: bool = False,
     is_parallelism_agnostic: bool = False,
     blocks_per_chunk: int = 1,
+    row_layout: OffloadingRowLayout | None = None,
 ) -> OffloadingConfig:
     if world_size is None:
         world_size = tp_size
@@ -110,6 +113,7 @@ def _make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         kv_cache_layout="LBNHC",
+        row_layout=row_layout,
     )
 
 
@@ -1454,6 +1458,26 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity(make_tier):
     finally:
         tp2_tier.shutdown()
         tp4_tier.shutdown()
+
+
+def test_obj_tier_namespace_includes_row_layout(make_tier):
+    """Rows laid out differently must not share object keys, nor share them with
+    a writer that records no row layout."""
+    names = {
+        make_tier(
+            offloading_spec=SimpleNamespace(
+                config=_make_offloading_config(False, row_layout=row_layout),
+                async_init=False,
+                blocks_per_chunk=1,
+            )
+        )[0]._file_mapper.get_file_name(key(1))
+        for row_layout in (
+            None,
+            OffloadingRowLayout("v1", ((OffloadingRowGroup(1, (("a", 8),)),),)),
+            OffloadingRowLayout("v1", ((OffloadingRowGroup(2, (("a", 8),)),),)),
+        )
+    }
+    assert len(names) == 3
 
 
 def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):

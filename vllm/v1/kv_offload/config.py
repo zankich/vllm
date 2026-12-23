@@ -118,6 +118,24 @@ class OffloadingParallelConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OffloadingRowGroup:
+    # Original KVCacheConfig group index.
+    group_id: int
+    # (layer name, page size in bytes) of each layer, in the order their pages
+    # lie in a block.
+    layer_pages: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OffloadingRowLayout:
+    # Name of the rule that places the groups' blocks in a chunk row. A change
+    # to the rule needs a new name.
+    format: str
+    # The offloaded groups of each pipeline stage, by PP rank.
+    stages: tuple[tuple[OffloadingRowGroup, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # CPU bytes reserved for each worker per block, the same on every pipeline
@@ -144,6 +162,9 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Layout of a chunk row, set when the fields above do not determine it. The
+    # same on the scheduler and on every worker.
+    row_layout: OffloadingRowLayout | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
