@@ -1274,6 +1274,18 @@ def unified_attention(
         assert k_scale_cache is not None and v_scale_cache is not None, (
             f"{kv_quant_mode.name} requires k_scale_cache / v_scale_cache"
         )
+    if (
+        kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+        and q_descale is None
+        and q.dtype == current_platform.fp8_dtype()
+    ):
+        # USE_FP8_Q_DESCALE compiles true for a platform-fp8 query, so
+        # the kernel would read the null q_scale pointer.
+        raise ValueError(
+            "fp8 query with per-tensor quantized KV requires q_descale; "
+            "pass the query scale or keep queries in bf16 for in-kernel "
+            "KV dequant."
+        )
 
     use_mm_prefix = False
     max_mm_ranges = 0
@@ -1312,6 +1324,14 @@ def unified_attention(
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
     dev_idx = q.device.index if q.device.index is not None else 0
 
+    # FP8 KV below SM89 skips the tuned large-head launch: its tiles and stages
+    # exceed what the launch cap below allows.
+    fp8_kv_below_sm89 = (
+        current_platform.is_cuda()
+        and not current_platform.has_device_capability(89)
+        and k.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
+    )
+
     # Prefill-shaped head_size 256/512 batches (diffusion-gemma canvas, gemma-4
     # global & sliding layers) are under-tiled by the decode defaults.
     is_xpu = current_platform.is_xpu()
@@ -1329,7 +1349,7 @@ def unified_attention(
             q_element_size=q.element_size(),
             device_idx=dev_idx,
         )
-        if gemma_cfg.tuned_large_head:
+        if gemma_cfg.tuned_large_head and not fp8_kv_below_sm89:
             assert gemma_cfg.block_m is not None
             BLOCK_M = gemma_cfg.block_m
             launch_num_warps = gemma_cfg.num_warps
@@ -1405,6 +1425,18 @@ def unified_attention(
     TILE_SIZE_DECODE = _get_tile_size(
         head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
+
+    # SM80/86 shared memory (100KB per block) cannot hold the default
+    # head_dim-512 prefill tiles with Triton's default pipelining (114944 B
+    # required against the 101376 B limit). Cap num_stages at 1 and halve
+    # the prefill tile for large heads below SM89 — only for
+    # fp8-KV serving, the workload the constraint was measured on; every
+    # other prefill keeps stock launch behavior.
+    if fp8_kv_below_sm89:
+        if launch_num_stages is None:
+            launch_num_stages = 1
+        if head_size > 256:
+            TILE_SIZE_PREFILL = 16
 
     # Only the 2D path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
     if tuned_prefill_tile is not None:

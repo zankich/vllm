@@ -241,9 +241,21 @@ def _init_kv_cache_quant(
                 CompressedTensorsKVCacheMethod,
             )
 
-            if not isinstance(quant_method, CompressedTensorsKVCacheMethod) or (
+            _scheme_calibrated = not isinstance(
+                quant_method, CompressedTensorsKVCacheMethod
+            ) or (
                 cast(CompressedTensorsConfig, quant_method.quant_config).kv_cache_scheme
                 is not None
+            )
+            # Below SM89, e5m2 is the only fp8 KV flavor triton can compile,
+            # so the Triton backend allows it even for checkpoints with a
+            # calibrated kv_cache_scheme: the static scales were calibrated
+            # for e4m3 semantics, and e5m2 storage adds mantissa noise
+            # (2-bit vs 3-bit) but no range risk.
+            if _scheme_calibrated and (
+                not current_platform.is_cuda()
+                or current_platform.has_device_capability(89)
+                or layer.attn_backend.get_name() != "TRITON_ATTN"
             ):
                 raise ValueError(
                     "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
