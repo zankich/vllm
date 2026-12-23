@@ -362,9 +362,10 @@ def build_offloading_config(
         resolved_dtype_str if cache_dtype_str == "auto" else cache_dtype_str
         for group in kv_cache_config.kv_cache_groups
         for spec in group.kv_cache_specs.values()
-        if (cache_dtype_str := getattr(spec, "cache_dtype_str", None))
+        if isinstance(spec, MLAAttentionSpec)
+        and (cache_dtype_str := spec.cache_dtype_str)
     }
-    cache_dtype = (
+    cache_dtype = kv_cache_config.stored_cache_dtype(
         spec_cache_dtypes.pop() if len(spec_cache_dtypes) == 1 else resolved_dtype_str
     )
 

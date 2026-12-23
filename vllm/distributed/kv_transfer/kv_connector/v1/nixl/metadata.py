@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -182,6 +183,7 @@ def get_nixl_compatibility_factors(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> dict[str, Any]:
     """Return the factors hashed by `compute_nixl_compatibility_hash`.
 
@@ -192,7 +194,7 @@ def get_nixl_compatibility_factors(
     - vLLM version and NIXL connector version
     - Model identity (name, and resolved revision when pinned with `--revision`)
     - Model architecture (dtype, KV heads, layers)
-    - KV cache format (dtype, sliding window)
+    - KV cache format (dtype as stored, sliding window)
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
@@ -219,7 +221,7 @@ def get_nixl_compatibility_factors(
     cache_config = vllm_config.cache_config
     is_hma_enabled = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
 
-    factors = {
+    factors: dict[str, Any] = {
         # Version compatibility
         "vllm_version": vllm_version,
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
@@ -239,6 +241,14 @@ def get_nixl_compatibility_factors(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    # The configured dtypes do not say when fp8 is stored as e5m2.
+    if kv_cache_config is not None:
+        stored_cache_dtype = kv_cache_config.stored_cache_dtype
+        factors["cache_dtype"] = stored_cache_dtype(factors["cache_dtype"])
+        if (speculative := factors["speculative_config"]) is not None:
+            speculative["kv_cache_dtype"] = stored_cache_dtype(
+                speculative["kv_cache_dtype"]
+            )
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
@@ -256,6 +266,7 @@ def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -268,7 +279,10 @@ def compute_nixl_compatibility_hash(
     from vllm.config.utils import hash_factors
 
     factors = get_nixl_compatibility_factors(
-        vllm_config, attn_backend_name, transfer_mode=transfer_mode
+        vllm_config,
+        attn_backend_name,
+        transfer_mode=transfer_mode,
+        kv_cache_config=kv_cache_config,
     )
     compat_hash = hash_factors(factors)
     logger.debug("NIXL compatibility hash: %s, factors: %s", compat_hash, factors)

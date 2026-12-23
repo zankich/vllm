@@ -87,8 +87,9 @@ realized capacity may be slightly smaller because the budget is rounded down
 to complete host blocks. Under pipeline parallelism every stage uses the same
 host block count, sized from the whole model's layers, and each stage pins only
 its own layers' share, so the stages' pinned bytes together make up one budget
-per copy. QSA pins one copy. MLA pins one copy per tensor-parallel rank, because
-the shared allocation needs a single stage. `hisparse_config.auto_total_host_mem_gib` does not support
+per copy. QSA pins one copy per K/V head replica. MLA pins one copy per
+tensor-parallel rank, because the shared allocation needs a single stage.
+`hisparse_config.auto_total_host_mem_gib` does not support
 pipeline parallelism, so set `host_pool_gib` there.
 
 Startup logs report two concurrency bounds at `max_model_len`. The generic

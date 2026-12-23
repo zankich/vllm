@@ -654,6 +654,14 @@ class AttentionSpec(KVCacheSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class E5M2AttentionSpec(AttentionSpec):
+    """FP8 pages a backend stores as e5m2, whichever fp8 format the KV cache dtype
+    names."""
+
+    cache_dtype_str: str = "fp8_e5m2"
+
+
+@dataclass(frozen=True, kw_only=True)
 class MLAAttentionSpec(AttentionSpec):
     # TODO(Lucas/Chen): less hacky way to do this
     cache_dtype_str: str | None = None
@@ -1016,6 +1024,21 @@ class KVCacheConfig:
         """The whole model's kv cache groups, each holding only those of its
         layers in `layers` (a pipeline stage's)."""
         return [group.for_layers(layers) for group in self.global_kv_cache_groups]
+
+    def stored_cache_dtype(self, cache_dtype: str) -> str:
+        """`cache_dtype` as the name of the stored bytes, for identities shared with
+        other hosts. The same on every pipeline stage."""
+        if not any(
+            isinstance(spec, E5M2AttentionSpec)
+            for group in self.kv_cache_groups
+            for spec in group.global_kv_cache_specs.values()
+        ):
+            return cache_dtype
+        # Not a configurable name: a backend may store e4m3 under fp8_e5m2.
+        stored = "fp8_stored_as_e5m2"
+        if cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+            return stored
+        return f"{cache_dtype}+{stored}"
 
     @property
     def max_stage_bytes_per_block(self) -> int:
