@@ -4534,6 +4534,8 @@ def test_primary_tier_shutdown_waits_for_a_hash_in_flight(monkeypatch):
     key = to_keys([1])[0]
     assert primary.prepare_write([key], {}, _CTX) is not None
     primary.complete_write([key], {}, _CTX)
+    assert primary._integrity is not None
+    recorded = primary._integrity[key]
 
     hashing, resume = threading.Event(), threading.Event()
     real = integrity._sha256
@@ -4545,15 +4547,18 @@ def test_primary_tier_shutdown_waits_for_a_hash_in_flight(monkeypatch):
 
     monkeypatch.setattr(integrity, "_sha256", gated)
     with ThreadPoolExecutor() as callers:
-        verdict = callers.submit(
-            primary.verify_stored_slot, key, primary.get_kv_memoryview().cast("B")[:16]
+        digest = callers.submit(
+            integrity.slot_checksum,
+            key,
+            primary.get_kv_memoryview().cast("B")[:16],
+            primary._checksum_pool,
         )
         assert hashing.wait(10)
         stopped = callers.submit(primary.shutdown)
         assert wait([stopped], timeout=0.5).not_done
         assert primary._kv_bytes is not None
         resume.set()
-        assert verdict.result(10) is True
+        assert digest.result(10) == recorded
         stopped.result(10)
     assert primary._kv_bytes is None
 

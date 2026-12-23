@@ -73,6 +73,14 @@ def test_slot_checksum_binds_key(pool, size):
     )
 
 
+@pytest.mark.parametrize("size", [0, 7, _SLICE, _SLOT_LEN])
+def test_slot_checksum_is_the_same_without_a_pool(pool, size):
+    payload = os.urandom(size)
+    assert integrity.slot_checksum(b"k1", payload) == integrity.slot_checksum(
+        b"k1", payload, pool
+    )
+
+
 def test_slot_checksum_raises_a_hash_error_of_a_pool_thread(pool, monkeypatch):
     def failing(data):
         raise MemoryError("hash failed")

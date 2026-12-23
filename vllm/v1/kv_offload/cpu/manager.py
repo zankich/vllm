@@ -208,12 +208,15 @@ class CPUOffloadingManager(OffloadingManager):
         self, key: OffloadKey, payload: bytes | memoryview
     ) -> bool | None:
         """Whether payload matches the checksum recorded when the key's store
-        completed, or None when checksums are off or the key has no record."""
+        completed, or None when checksums are off or the key has no record.
+
+        Hashes on the calling thread: a tier's I/O threads would otherwise
+        queue ahead of the scheduler on the checksum pool.
+        """
         recorded = None if self._integrity is None else self._integrity.get(key)
         if recorded is None:
             return None
-        assert self._checksum_pool is not None
-        return slot_checksum(key, payload, self._checksum_pool) == recorded
+        return slot_checksum(key, payload) == recorded
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -810,6 +813,19 @@ class CPUOffloadingManager(OffloadingManager):
         stored_positions: list[int | None] = []
         removed_keys: list[OffloadKey] = []
 
+        if success and self._integrity is not None:
+            # Hash every chunk before any changes state, so an error leaves the
+            # whole store pending.
+            self._integrity.update(
+                {
+                    key: self._slot_checksum(key)
+                    for key in keys
+                    if (chunk := self._policy.get(key)) is not None
+                    and not chunk.is_ready
+                    and not chunk.invalidated
+                }
+            )
+
         now = monotonic()
         for i, key in enumerate(keys):
             chunk = self._policy.get(key)
@@ -818,8 +834,6 @@ class CPUOffloadingManager(OffloadingManager):
             self._num_write_pending_chunks -= 1
             # An invalidated store is dropped like a failed one.
             if success and not chunk.invalidated:
-                if self._integrity is not None:
-                    self._integrity[key] = self._slot_checksum(key)
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
                 self._num_evictable_cache_chunks += 1
