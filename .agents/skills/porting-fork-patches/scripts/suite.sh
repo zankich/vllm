@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run pytest on the CPU inside the upstream image, with the tree's tests/ and every
 # vllm/ file that differs from the base commit mounted over the installed package.
+# calib/, examples/ and rust/ are mounted too when the tree has them.
 # Usage: [COLLECT=1] [IMAGE=..] [TREE=..] [BASE=..] suite.sh <label> <pytest args>
 # Test paths are the arguments under tests/ or calib/. Write options that take a path
 # as --option=path.
@@ -82,9 +83,11 @@ mounts=(
   --mount "type=bind,src=$hf_cache,dst=/root/.cache/huggingface"
   --mount "type=bind,src=$PORT_RUN,dst=/out"
 )
-if [[ -d $tree/calib ]]; then
-  mounts+=(--mount "type=bind,src=$tree/calib,dst=/w/calib,readonly")
-fi
+for dir in calib examples rust; do
+  if [[ -d $tree/$dir ]]; then
+    mounts+=(--mount "type=bind,src=$tree/$dir,dst=/w/$dir,readonly")
+  fi
+done
 changed=$(
   git -C "$tree" -c core.quotePath=false diff --name-only --no-renames --diff-filter=AMT "$base" -- vllm/
   git -C "$tree" -c core.quotePath=false ls-files --others --exclude-standard -- vllm/
