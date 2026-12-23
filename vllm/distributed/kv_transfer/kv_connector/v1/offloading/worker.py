@@ -282,6 +282,10 @@ class OffloadingConnectorWorker:
             self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
+        # A load the scheduler never issued wrote no block, so it is reported by
+        # request, not by block, for every cache layout.
+        self._failed_recving |= metadata.failed_loads
+        self._rejected_loads |= metadata.failed_loads
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():

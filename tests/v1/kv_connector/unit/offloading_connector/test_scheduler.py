@@ -6,6 +6,7 @@ import time
 import weakref
 from array import array
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
 from types import SimpleNamespace
@@ -50,8 +51,10 @@ from vllm.config import (
     KVTransferConfig,
     ParallelConfig,
     SpeculativeConfig,
+    set_current_vllm_config,
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
@@ -115,6 +118,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
+from vllm.v1.engine import FinishReason
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -133,6 +137,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingKVEventsConfig,
     OffloadingManager,
     OffloadKey,
+    OffloadKeyVanishedError,
     OffloadPolicy,
     ReqContext,
     RequestOffloadingContext,
@@ -164,6 +169,7 @@ from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
     MultiModuleMTPSpeculatorConfig,
 )
+from vllm.v1.worker.utils import allocate_kv_cache
 
 
 def _as_mock(value: object) -> MagicMock:
@@ -1556,6 +1562,62 @@ def test_deferred_load_does_not_leave_manager_locked():
     assert not manager.lock.locked()
 
 
+def test_vanished_deferred_load_releases_its_commit_pins():
+    """A request waiting for its KV counts as live, so no later step would
+    release the pins of a plan whose load vanished. The chunks must be evictable
+    as soon as the load fails."""
+    manager = CPUOffloadingManager(num_chunks=2)
+    scheduler = _make_partial_tail_scheduler(manager=manager)
+    request = _make_real_partial_tail_request(scheduler, "req")
+    req_status = scheduler._req_status["req"]
+    boundary_keys = [
+        req_status.register_boundary_key(group_config.group_idx, 28)
+        for group_config in scheduler.config.kv_group_configs
+    ]
+    writer = ReqContext(req_id="writer")
+    manager.on_new_request(writer)
+
+    def store(keys: list[OffloadKey]) -> list[OffloadKey]:
+        output = manager.prepare_store(
+            keys, [28] * len(keys), writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+        if output is None:
+            return []
+        manager.complete_store(
+            output.keys_to_store,
+            [28] * len(output.keys_to_store),
+            writer,
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        return list(output.keys_to_store)
+
+    assert store(boundary_keys) == boundary_keys
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (12, True)
+    # The core parks the request and defers its load past this step.
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert store(to_keys([1, 2])) == []
+
+    with patch.object(
+        manager, "prepare_load", side_effect=OffloadKeyVanishedError(boundary_keys[0])
+    ):
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(11), KVCacheBlock(12)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(21)],
+                )
+            ),
+            num_external_tokens=12,
+        )
+
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.failed_loads == {"req"}
+    assert store(to_keys([1, 2])) == to_keys([1, 2])
+
+
 def test_sync_partial_tail_load_targets_hashed_blocks():
     """A sync load's blocks are hashed at allocation; the partial-tail load
     must still target them, matching the async case."""
@@ -2113,6 +2175,8 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
     )
     scheduler = runner.connector_scheduler
     request = MagicMock(request_id="mixed")
+    # The restore-accounting summary reads the request's total extent.
+    request.num_prompt_tokens = request.num_tokens = 2 * block_size
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
@@ -2264,6 +2328,8 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
     request = MagicMock(request_id="sparse")
+    # The restore-accounting summary reads the request's total extent.
+    request.num_prompt_tokens = request.num_tokens = 4 * chunk_size
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
@@ -2866,6 +2932,219 @@ def test_partial_lookup_anchor_loads_only_verified_chunks():
     assert load_job.dst_spec.block_ids.tolist() == [31, 32, 41]
     assert load_job.dst_spec.group_sizes == [2, 1]
     assert load_job.dst_spec.block_indices == [0, 1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "with_partial_tail", [True, False], ids=["partial_tail", "clean"]
+)
+def test_restore_accounting_logs_no_violation(caplog_vllm, with_partial_tail):
+    # Partial-tail restore on a cold GPU prefix: the boundary key extends
+    # past the last complete chunk. The capacity invariant must include
+    # the boundary extent for non-window groups, otherwise a corruption-
+    # class VIOLATION floods the log on every correct partial-tail
+    # restore. The clean (no partial tail) case is parametrized alongside
+    # so a fix that masks the clean case cannot regress here.
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+    )
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    if with_partial_tail:
+        num_external_tokens = 28
+    else:
+        req_status.partial_tail_boundary = None
+        num_external_tokens = 16
+    with caplog_vllm.at_level(
+        "ERROR",
+        logger="vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler",
+    ):
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(31), KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=num_external_tokens,
+        )
+    violations = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if "restore-accounting VIOLATION" in record.getMessage()
+    ]
+    assert violations == [], f"unexpected restore-accounting VIOLATION(s): {violations}"
+
+
+@pytest.mark.cpu_test
+def test_restore_accounting_counts_resident_head_tokens(caplog_vllm):
+    # A load that starts past the first fresh block: the first FA block is
+    # already resident (hashed, e.g. re-allocation after preemption kept
+    # part of the prefix), so the walk starts at block 1. The resident
+    # head covers [0,16) without loading anything; the capacity invariant
+    # must count that span or every such restore logs a false
+    # corruption-class VIOLATION.
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+    )
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    resident = KVCacheBlock(
+        31, block_hash=make_block_hash_with_group_id(BlockHash(b"h3"), 0)
+    )
+    with caplog_vllm.at_level(
+        "ERROR",
+        logger="vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler",
+    ):
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [resident, KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=28,
+        )
+    violations = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if "restore-accounting VIOLATION" in record.getMessage()
+    ]
+    assert violations == [], f"unexpected restore-accounting VIOLATION(s): {violations}"
+    # Premise pin: the load really does start past the first fresh block
+    # in both groups (block index 1, not 0).
+    [load_job] = scheduler._current_batch_load_jobs.values()
+    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+    assert load_job.dst_spec.block_indices == [1, 1]
+
+
+@pytest.mark.cpu_test
+def test_restore_accounting_line_logs_at_debug_not_info(caplog_vllm):
+    # The per-restore arithmetic line fires on every restore; at INFO it
+    # floods the log under prefix-heavy serving. It is a debugging aid
+    # and belongs at DEBUG. Pin both directions: silent at INFO, present
+    # at DEBUG, so a fix cannot simply delete the line.
+    logger_name = "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler"
+
+    def restore_once():
+        scheduler = _make_partial_tail_scheduler()
+        request, req_status = _make_anchored_partial_tail_request(
+            scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+        )
+        probe = scheduler_module._LookupProbe()
+        assert scheduler._lookup(req_status, probe=probe) == 28
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(31), KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=28,
+        )
+
+    with caplog_vllm.at_level("INFO", logger=logger_name):
+        restore_once()
+    info_lines = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if "restore-accounting req=" in record.getMessage()
+    ]
+    assert info_lines == [], f"restore-accounting line fired at INFO: {info_lines}"
+
+    with caplog_vllm.at_level("DEBUG", logger=logger_name):
+        restore_once()
+    debug_lines = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if "restore-accounting req=" in record.getMessage()
+    ]
+    assert len(debug_lines) == 1, (
+        f"expected exactly one restore-accounting DEBUG line, got: {debug_lines}"
+    )
+
+
+@pytest.mark.cpu_test
+def test_prepare_load_vanished_key_is_reported_as_failed_load():
+    """A key that vanished before prepare_load fails the whole load: no load
+    job and no store-progress update, and the step metadata reports the
+    request as a failed receive once."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+    )
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    scheduler.manager.prepare_load = vanished  # type: ignore[method-assign]
+    handlers = list(scheduler._store_handlers.values())
+    assert handlers
+    with ExitStack() as stack:
+        hooks = [
+            stack.enter_context(patch.object(handler, "on_load_scheduled"))
+            for handler in handlers
+        ]
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(31), KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=28,
+        )
+    for hook in hooks:
+        hook.assert_not_called()
+    assert req_status.load_key_ranges == []
+    assert req_status.partial_tail_boundary is None
+    assert not req_status.transfer_jobs
+
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert not meta.load_jobs
+    assert meta.failed_loads == {request.request_id}
+    next_meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(next_meta, OffloadingConnectorMetadata)
+    assert next_meta.failed_loads == set()
+
+
+@pytest.mark.cpu_test
+def test_sync_load_vanished_key_fails_loudly():
+    """A sync load's request runs this step on the unloaded KV, which a
+    failed receive cannot undo: a vanished key fails loudly instead."""
+    scheduler = _make_partial_tail_scheduler()
+    scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
+    assert "req" in scheduler._current_batch_sync_loads
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    scheduler.manager.prepare_load = vanished  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="req"):
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks(
+                (
+                    [KVCacheBlock(31), KVCacheBlock(32)],
+                    [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+                )
+            ),
+            num_external_tokens=28,
+        )
+
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.failed_loads == set()
 
 
 @pytest.mark.cpu_test
@@ -3580,6 +3859,287 @@ def test_scheduler_reports_allocation_failure(request_runner):
     # One attempt while the request runs, and one for its drain, abandoned
     # with no pending work.
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_vanished_pinned_load_follows_kv_load_failure_policy(
+    request_runner, policy: str
+):
+    """A load the manager can no longer serve reaches the core scheduler as
+    a failed receive: "fail" finishes the request with an error, while
+    "recompute" reschedules it with nothing computed."""
+    block_size = 4
+    num_tokens = 3 * block_size
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        kv_load_failure_policy=policy,
+    )
+    scheduler = runner.scheduler
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.prepare_load = vanished
+    runner.new_request(token_ids=[0] * num_tokens)
+    req_id = str(runner.req_id)
+    request = scheduler.requests[req_id]
+
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    meta = scheduler_output.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert not meta.load_jobs
+    assert meta.failed_loads == {req_id}
+
+    runner.worker_connector.bind_connector_metadata(meta)
+    runner.worker_connector.start_load_kv(runner._dummy_ctx)
+    results = runner.worker_connector.get_transfer_results(
+        scheduler_output.finished_req_ids
+    )
+    runner.worker_connector.clear_connector_metadata()
+    model_runner_output = KVOutputAggregator(1).aggregate(
+        [
+            ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput(
+                    finished_recving=results.finished_recving,
+                    failed_recving=results.failed_recving,
+                )
+            )
+        ]
+    )
+    assert model_runner_output is not None
+    engine_outputs = scheduler.update_from_output(scheduler_output, model_runner_output)
+
+    if policy == "fail":
+        assert request.status == RequestStatus.FINISHED_ERROR
+        (output,) = engine_outputs[0].outputs
+        assert output.request_id == req_id
+        assert output.finish_reason == FinishReason.ERROR
+        # The next step signals the finish to the connector and frees all.
+        scheduler.schedule()
+        assert req_id not in scheduler.requests
+        assert req_id not in runner.connector_scheduler._req_status
+        assert (
+            scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+            == num_free_blocks
+        )
+    else:
+        assert not any(out.outputs for out in engine_outputs.values())
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.num_computed_tokens == 0
+        # The vanished key now answers MISS: the retry recomputes it all.
+        runner.manager.lookup.return_value = LookupResult.MISS
+        scheduler_output = scheduler.schedule()
+        assert request.status == RequestStatus.RUNNING
+        (new_req,) = scheduler_output.scheduled_new_reqs
+        assert new_req.req_id == req_id
+        assert new_req.num_computed_tokens == 0
+        assert scheduler_output.num_scheduled_tokens[req_id] == num_tokens
+
+
+@pytest.mark.parametrize("vanish", [True, False], ids=["vanished", "served"])
+def test_vanished_pinned_load_keeps_prefix_restorable(request_runner, vanish: bool):
+    """The load bookkeeping lands only after prepare_load succeeds, because the
+    chunk-level store progress decides which chunks the recompute policy offers
+    again. A vanished key must leave that progress at the first chunk."""
+    block_size = 4
+    num_tokens = 3 * block_size
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        kv_load_failure_policy="recompute",
+    )
+    scheduler = runner.scheduler
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    if vanish:
+        runner.manager.prepare_load = vanished
+    runner.manager.on_new_request.return_value = RequestOffloadingContext(
+        policy=OffloadPolicy.CHUNK_LEVEL
+    )
+    runner.new_request(token_ids=[0] * num_tokens)
+    req_id = str(runner.req_id)
+
+    scheduler.schedule()
+
+    on_compute = _on_compute(runner.connector_scheduler)
+    req_status = runner.connector_scheduler._req_status[req_id]
+    firsts = [
+        on_compute.first_live_chunk_idx(req_status, i)
+        for i in range(len(req_status.group_states))
+    ]
+    if vanish:
+        assert all(f == 0 for f in firsts)
+    else:
+        assert all(f is not None and f > 0 for f in firsts)
+
+
+def test_vanished_load_reported_once_across_polls(request_runner):
+    """A vanished load reaches the core scheduler as one failed receive: the
+    first poll reports it and no later poll or step metadata repeats it."""
+    block_size = 4
+    num_tokens = 3 * block_size
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        kv_load_failure_policy="recompute",
+    )
+    scheduler = runner.scheduler
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.prepare_load = vanished
+    runner.new_request(token_ids=[0] * num_tokens)
+    req_id = str(runner.req_id)
+
+    scheduler_output = scheduler.schedule()
+    meta = scheduler_output.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.failed_loads == {req_id}
+    worker = runner.worker_connector
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv(runner._dummy_ctx)
+    # Between-step poll.
+    polled = worker.get_transfer_results(set())
+    assert polled.failed_recving == {req_id}
+    assert req_id in polled.finished_recving
+    step_end = worker.get_transfer_results(scheduler_output.finished_req_ids)
+    assert step_end.failed_recving == set()
+    assert req_id not in step_end.finished_recving
+    worker.clear_connector_metadata()
+    # The next step's metadata does not replay it.
+    next_meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(next_meta, OffloadingConnectorMetadata)
+    assert next_meta.failed_loads == set()
+    # The sent set is not aliased.
+    assert meta.failed_loads == {req_id}
+
+
+def test_vanished_load_fails_after_every_rank_reports(request_runner):
+    """Each rank reports a vanished load in finished_recving as well as
+    failed_recving, so with two ranks the aggregator's per-request count
+    surfaces the failure only once the second rank has reported."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        kv_load_failure_policy="fail",
+    )
+    scheduler = runner.scheduler
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.prepare_load = vanished
+    runner.new_request(token_ids=[0] * 3 * block_size)
+    req_id = str(runner.req_id)
+    request = scheduler.requests[req_id]
+    kv_cache_config = scheduler.kv_cache_config
+    second_worker = OffloadingConnector(
+        scheduler.vllm_config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        scheduler.vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+    with set_current_vllm_config(scheduler.vllm_config):
+        second_worker.register_kv_caches(kv_caches)
+
+    def rank_output(worker, scheduler_output):
+        worker.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+        worker.start_load_kv(runner._dummy_ctx)
+        results = worker.get_transfer_results(scheduler_output.finished_req_ids)
+        worker.clear_connector_metadata()
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(
+                finished_recving=results.finished_recving,
+                failed_recving=results.failed_recving,
+            )
+        )
+
+    aggregator = KVOutputAggregator(2)
+    first_output = scheduler.schedule()
+    assert first_output.kv_connector_metadata.failed_loads == {req_id}
+    rank1_report = rank_output(second_worker, first_output)
+    # Rank 1's report lands a step late: rank 0's alone leaves the count open.
+    partial = aggregator.aggregate(
+        [
+            rank_output(runner.worker_connector, first_output),
+            ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput()),
+        ]
+    )
+    assert partial is not None and partial.kv_connector_output is not None
+    assert partial.kv_connector_output.failed_recving == set()
+    scheduler.update_from_output(first_output, partial)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    second_output = scheduler.schedule()
+    full = aggregator.aggregate(
+        [rank_output(runner.worker_connector, second_output), rank1_report]
+    )
+    assert full is not None and full.kv_connector_output is not None
+    assert full.kv_connector_output.failed_recving == {req_id}
+    engine_outputs = scheduler.update_from_output(second_output, full)
+    assert request.status == RequestStatus.FINISHED_ERROR
+    (output,) = engine_outputs[0].outputs
+    assert output.request_id == req_id
+    assert output.finish_reason == FinishReason.ERROR
+
+
+def test_vanished_load_fails_the_receive_with_two_cache_groups(request_runner):
+    """The core rejects block errors when there is more than one KV cache group,
+    so a vanished load must be reported by request and also finish its receive."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=20,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                [f"layer{group_idx}"],
+                AttentionSpec(
+                    block_size=block_size * (group_idx + 1),
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+            for group_idx in range(2)
+        ],
+    )
+
+    def vanished(keys, positions, req_context):
+        raise OffloadKeyVanishedError(next(iter(keys)))
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.prepare_load = vanished
+    runner.new_request(token_ids=[0] * 4 * block_size)
+    req_id = str(runner.req_id)
+    meta = runner.scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.failed_loads == {req_id}
+
+    worker = runner.worker_connector.connector_worker
+    assert worker is not None
+    worker.start_kv_transfers(meta)
+    assert worker.get_finished(set()) == (set(), {req_id})
+    assert worker.take_failed_recving() == {req_id}
+    assert worker.get_block_ids_with_load_errors() == set()
 
 
 def _consume_at_most(capacities: Iterable[int]):
@@ -4523,6 +5083,33 @@ def test_step_releases_the_manager_before_the_model_runs(request_runner):
     lock = runner.manager.lock
     assert lock.__enter__.call_count > 0
     assert lock.__enter__.call_count == lock.__exit__.call_count
+
+
+def test_step_left_open_by_a_failed_schedule_is_released_with_a_warning(
+    request_runner, caplog_vllm
+):
+    """A schedule() that raised mid-step leaves the manager held. The next
+    hook recovers it and reports the recovery as a warning, not an error."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    runner.manager.lookup.side_effect = RuntimeError("lookup failed")
+    runner.new_request(token_ids=[1] * 8)
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        runner.scheduler.schedule()
+
+    runner.connector_scheduler.update_connector_output(KVConnectorOutput())
+
+    lock = runner.manager.lock
+    assert lock.__enter__.call_count == lock.__exit__.call_count
+    recovered = [
+        record
+        for record in caplog_vllm.records
+        if "left held by a previous schedule()" in record.getMessage()
+    ]
+    assert [record.levelname for record in recovered] == ["WARNING"]
 
 
 def test_has_pending_push_work_follows_the_manager_report(request_runner):
