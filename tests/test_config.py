@@ -3717,8 +3717,9 @@ def test_draft_eplb_defaults_to_minimum_when_unset(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("sleep_mode", [False, True])
 def test_draft_vllm_config_keeps_target_cumem_allocator(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sleep_mode: bool
 ):
     """Drafters build their VllmConfig with `replace(model_config=draft)`, so
     the draft ModelConfig must carry the process-wide allocator settings: the
@@ -3729,7 +3730,7 @@ def test_draft_vllm_config_keeps_target_cumem_allocator(
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
     target_model_config.enable_cumem_allocator = True
-    target_model_config.enable_sleep_mode = True
+    target_model_config.enable_sleep_mode = sleep_mode
     draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
     speculative_config = SpeculativeConfig(
         method="eagle3",
@@ -3749,7 +3750,7 @@ def test_draft_vllm_config_keeps_target_cumem_allocator(
 
     draft = replace(vllm_config, model_config=speculative_config.draft_model_config)
     assert draft.model_config.enable_cumem_allocator
-    assert draft.model_config.enable_sleep_mode
+    assert draft.model_config.enable_sleep_mode == sleep_mode
 
 
 @pytest.mark.skip_global_cleanup
