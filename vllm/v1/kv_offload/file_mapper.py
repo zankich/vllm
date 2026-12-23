@@ -4,6 +4,7 @@
 import hashlib
 import json
 from collections.abc import Iterable
+from dataclasses import asdict
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -14,6 +15,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
+from vllm.v1.kv_offload.config import OffloadingRowLayout
 
 _BASE_PATH_HASH_LEN = 12
 _CONFIG_FILENAME = "config.json"
@@ -40,6 +42,7 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        row_layout: OffloadingRowLayout | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -80,6 +83,9 @@ class FileMapper:
                     "format records it in the storage namespace."
                 )
             self.fields["kv_cache_layout"] = kv_cache_layout
+        # Only written when set, so other deployments keep their namespaces.
+        if row_layout is not None:
+            self.fields["row_layout"] = asdict(row_layout)
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -123,6 +129,7 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            row_layout=config.row_layout,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:
