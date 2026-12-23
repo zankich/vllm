@@ -1324,8 +1324,7 @@ def unified_attention(
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
     dev_idx = q.device.index if q.device.index is not None else 0
 
-    # FP8 KV below SM89 skips the tuned large-head launch: its tiles and stages
-    # exceed what the launch cap below allows.
+    # FP8 KV below SM89 keeps the capped launch below instead of the tuned one.
     fp8_kv_below_sm89 = (
         current_platform.is_cuda()
         and not current_platform.has_device_capability(89)
@@ -1426,12 +1425,12 @@ def unified_attention(
         head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
 
-    # SM80/86 shared memory (100KB per block) cannot hold the default
+    # SM86 shared memory (101376 B per block) cannot hold the default
     # head_dim-512 prefill tiles with Triton's default pipelining (114944 B
-    # required against the 101376 B limit). Cap num_stages at 1 and halve
-    # the prefill tile for large heads below SM89 — only for
-    # fp8-KV serving, the workload the constraint was measured on; every
-    # other prefill keeps stock launch behavior.
+    # required). SM80 has more and takes the same launch conservatively. Cap
+    # num_stages at 1 and halve the prefill tile for large heads below SM89 —
+    # only for fp8-KV serving, the workload the constraint was measured on;
+    # every other prefill keeps stock launch behavior.
     if fp8_kv_below_sm89:
         if launch_num_stages is None:
             launch_num_stages = 1

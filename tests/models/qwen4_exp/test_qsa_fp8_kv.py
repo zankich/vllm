@@ -533,6 +533,27 @@ def test_maybe_load_env_gate(tmp_path, monkeypatch, caplog):
     assert any("applied static K/V scales" in r.message for r in caplog.records)
 
 
+def test_model_load_weights_applies_the_sidecar(tmp_path, monkeypatch):
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpModel
+
+    model = Qwen4ExpModel.__new__(Qwen4ExpModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace()
+    model._qsa_layer_ids = frozenset()
+    model.fused_shared_expert_layers = frozenset()
+    model.hyper_connection_mixer = None
+    layer = _fake_qsa_layer("a.attn")
+    torch.nn.Module.__init__(layer)
+    model.attn = layer
+    sidecar = _sidecar(tmp_path, {"a.attn": {"k_scale": 0.02, "v_scale": 0.04}})
+    monkeypatch.setenv("VLLM_QSA_KV_SCALES", str(sidecar))
+
+    model.load_weights([])
+
+    assert layer._k_scale.item() == pytest.approx(0.02, rel=1e-6)
+    assert layer._v_scale.item() == pytest.approx(0.04, rel=1e-6)
+
+
 # --- fused-prepare wiring and the calibration writer switch -------------------
 
 
@@ -623,9 +644,9 @@ def test_use_fused_qsa_prepare_wiring_pins_sm86_fp8_to_unfused_writer(
     """Drive the real constructor with the capability mocked both ways, so the
     conjunct's inputs flow from the config. The test asserts the wired
     value: on SM86 an e4m3 cache must resolve to the unfused writer
-    (the fused launch's fp8 cast does not compile below SM89), and on SM89 a
-    bf16 cache to the fused writer. The calibration switch must not perturb
-    either leg while it is unarmed."""
+    (the fused launch's fp8 cast does not compile below SM89), and on SM89
+    both a bf16 and an e4m3 cache to the fused writer. The calibration switch
+    must not perturb either leg while it is unarmed."""
     monkeypatch.setattr(qsa_mod.current_platform, "is_cuda", lambda: True)
 
     _mock_capability(monkeypatch, 86)
@@ -636,11 +657,12 @@ def test_use_fused_qsa_prepare_wiring_pins_sm86_fp8_to_unfused_writer(
     assert low.use_fused_qsa_prepare is False
 
     _mock_capability(monkeypatch, 89)
-    high = _build_real_qsa_layer("auto", 1)
-    assert high.kv_cache_dtype == "auto"
-    assert high.use_fused_qk_norm_rope_gate
-    assert high.indexer.use_fused_pre_indexer
-    assert high.use_fused_qsa_prepare is True
+    for cache_dtype in ("auto", "fp8_e4m3"):
+        high = _build_real_qsa_layer(cache_dtype, 1)
+        assert high.kv_cache_dtype == cache_dtype
+        assert high.use_fused_qk_norm_rope_gate
+        assert high.indexer.use_fused_pre_indexer
+        assert high.use_fused_qsa_prepare is True
 
 
 def test_collect_dir_forces_the_unfused_writer(monkeypatch, tp1_gloo):

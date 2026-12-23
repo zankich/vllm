@@ -553,7 +553,7 @@ def test_fp8_prefill_below_sm89_caps_launch_stages():
 def test_fp8_large_head_prefill_below_sm89_keeps_stage_cap():
     """fp8 KV with a large head on sub-SM89 launches with num_stages=1 and
     the halved prefill tile: the stock tile/stage combination needs
-    114944 B of shared memory against the 101376 B SM80/86 limit."""
+    114944 B of shared memory against the 101376 B SM86 limit."""
     kwargs = _launch_prefill_below_sm89(torch.float8_e5m2, head_size=512)
     assert kwargs.get("num_stages") == 1
     assert kwargs["TILE_SIZE"] == 16
@@ -579,6 +579,8 @@ def test_fp8_large_head_prefill_keeps_fork_launch_past_the_tuned_selector(cap):
     )
     assert kwargs.get("num_stages") == 1
     assert kwargs["TILE_SIZE"] == 16
+    assert kwargs["BLOCK_M"] == 16
+    assert "num_warps" not in kwargs
 
 
 @pytest.mark.parametrize("cap", [80, 86])
@@ -594,6 +596,8 @@ def test_fp8_sliding_window_prefill_keeps_fork_launch_past_the_tuned_selector(ca
     )
     assert kwargs.get("num_stages") == 1
     assert kwargs["TILE_SIZE"] == tua._get_tile_size(256, window, 2, is_prefill=True)
+    assert kwargs["BLOCK_M"] == 16
+    assert "num_warps" not in kwargs
 
 
 def test_bf16_large_head_prefill_below_sm89_keeps_the_tuned_launch():
