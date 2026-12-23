@@ -39,8 +39,9 @@ from vllm.v1.kv_offload.base import (
 logger = init_logger(__name__)
 
 # A drain declined after this many completed transfers is abandoned: the tier
-# cannot make room for it. Idle steps waiting on an in-flight transfer do not
-# count; with no completions, the drain ends when its source blocks are reused.
+# cannot make room for it. Steps waiting on an in-flight transfer or on another
+# request's committed plan do not count; with no completions, the drain ends when
+# its source blocks are reused.
 _MAX_DRAIN_DECLINES = 64
 
 

@@ -4583,6 +4583,89 @@ def test_store_completion_retries_a_stalled_drain():
     _as_mock(scheduler.manager.on_request_finished).assert_called_once()
 
 
+def _make_drain_behind_a_committed_plan():
+    """A finished request, "req", with two unstored chunks, and a request that
+    waits for device blocks. Its committed plan pins both chunks of the pool."""
+    scheduler = _make_dense_drain_scheduler()
+    manager = CPUOffloadingManager(num_chunks=2)
+    scheduler.manager = manager
+    waiting = _make_real_partial_tail_request(scheduler, "waiting", num_tokens=9)
+    keys = [make_offload_key(block_hash, 0) for block_hash in waiting.block_hashes]
+    writer = ReqContext(req_id="writer")
+    manager.on_new_request(writer)
+    assert manager.prepare_store(
+        keys, [4, 8], writer, trigger=StoreTrigger.ON_COMPUTE
+    ).keys_to_store == list(keys)
+    manager.complete_store(keys, [4, 8], writer, trigger=StoreTrigger.ON_COMPUTE)
+    _finish_drain_request(scheduler, num_chunks=2)
+    assert scheduler.get_num_new_matched_tokens(waiting, 0) == (8, True)
+    return scheduler, waiting
+
+
+def test_drain_outlasts_a_waiting_requests_commit_pins():
+    """The pins of a committed plan go without a transfer, so a drain they
+    leave no room for waits for them, however long the request waits. The wait
+    alone does not keep an idle engine stepping."""
+    scheduler, waiting = _make_drain_behind_a_committed_plan()
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([], [])
+
+    for _ in range(2 * _MAX_DRAIN_DECLINES):
+        assert "req" in scheduler._req_status
+        assert not scheduler.has_pending_push_work()
+        assert scheduler.get_num_new_matched_tokens(waiting, 0) == (8, True)
+        assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+
+    # The waiting request gets its device blocks and loads.
+    assert scheduler.get_num_new_matched_tokens(waiting, 0) == (8, True)
+    scheduler.update_state_after_alloc(
+        waiting,
+        KVCacheBlocks(([KVCacheBlock(31), KVCacheBlock(32)],)),
+        num_external_tokens=8,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert not meta.store_jobs
+    [load_job_id] = meta.load_jobs
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_job_id: 1}
+            )
+        )
+    )
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    assert "req" not in scheduler._req_status
+    assert not scheduler._connector_stats.reduce().get(
+        _ConnectorMetricName.ALLOCATION_FAILURE
+    )
+
+
+def test_drain_does_not_wait_for_a_finished_requests_plan():
+    """No step is due once every request has finished, so a drain that waited
+    for a finished request's plan would hold its state on an idle engine."""
+    scheduler, waiting = _make_drain_behind_a_committed_plan()
+    # The core accepts the load and defers it, so the pins outlast the step.
+    waiting.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    waiting.status = RequestStatus.FINISHED_ABORTED
+    scheduler.request_finished(waiting, ([],))
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req", "waiting"}
+    assert _drain_step(scheduler, finish) == ([], [])
+
+    assert not scheduler.has_pending_push_work()
+    assert not scheduler._req_status
+    reduced = scheduler._connector_stats.reduce()
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+
+
 def test_drain_with_retention_interval_reports_nothing():
     """Chunks the retention mask keeps out of a pass are not lost chunks: a
     drain that stores its whole tail reports no failure."""

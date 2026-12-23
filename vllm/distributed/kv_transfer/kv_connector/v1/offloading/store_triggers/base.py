@@ -61,8 +61,9 @@ class StoreJobSink(Protocol):
 
     @property
     def may_free_room(self) -> bool:
-        """Whether a transfer or manager work is pending, so the tier may gain
-        room for a declined drain."""
+        """Whether a transfer or manager work is pending, or an unfinished
+        request waits with a committed load plan, so the tier may gain room for
+        a declined drain."""
         ...
 
     def record_allocation_failure(self) -> None:
