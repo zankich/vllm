@@ -83,6 +83,18 @@ def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
     )
 
 
+def _max_slot_mapping_staging_rows(vllm_config: VllmConfig, max_num_reqs: int) -> int:
+    """Size of the slot-mapping staging buffer, with headroom.
+
+    A step stages one forward, at most `max_num_batched_tokens` rows, and its
+    mappings are resolved before the drafter runs.
+    """
+    max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    return 2 * max_num_batched_tokens + max_num_reqs * (
+        vllm_config.num_lookahead_tokens + 1
+    )
+
+
 _METRICS_INTERVAL = 2000
 
 
@@ -328,9 +340,8 @@ class HiSparseConnectorWorker:
         self.dma_stream = new_unpooled_stream(device) if self.is_host_writer else None
         self._slot_mapping_staging = None
         if self.is_host_writer:
-            max_mirror_rows = (
-                self.vllm_config.scheduler_config.max_num_batched_tokens
-                + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
+            max_mirror_rows = _max_slot_mapping_staging_rows(
+                self.vllm_config, max_num_reqs
             )
             self._slot_mapping_staging = _SlotMappingStaging(
                 stream=new_unpooled_stream(device),
