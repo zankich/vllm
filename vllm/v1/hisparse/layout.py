@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass, replace
 
+import regex as re
+
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
 from vllm.logger import init_logger
@@ -379,7 +381,13 @@ def create_hisparse_layout(
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
     if not host_group.kv_cache_specs:
-        stage_layers = sorted({name for group in groups for name in group.layer_names})
+        stage_layers = sorted(
+            {name for group in groups for name in group.layer_names},
+            key=lambda name: [
+                int(part) if part.isdigit() else part
+                for part in re.split(r"(\d+)", name)
+            ],
+        )
         raise ValueError(
             f"Pipeline stage of {len(stage_layers)} layers, {stage_layers[0]} to "
             f"{stage_layers[-1]}, has no HiSparse host layers."

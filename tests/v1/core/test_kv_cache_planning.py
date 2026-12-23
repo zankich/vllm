@@ -350,14 +350,14 @@ def test_hisparse_stage_without_host_layers_raises(monkeypatch):
     )
     layer_configs = [
         *qsa_hisparse_stage([0, 1]),
-        *qsa_hisparse_stage([], [], [2, 3]),
+        *qsa_hisparse_stage([], [], [9, 10]),
     ]
 
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Pipeline stage of 2 layers, model.layers.2.linear_attn to "
-            "model.layers.3.linear_attn, has no HiSparse host layers."
+            "Pipeline stage of 2 layers, model.layers.9.linear_attn to "
+            "model.layers.10.linear_attn, has no HiSparse host layers."
         ),
     ):
         plan_kv_cache(vllm_config, layer_configs, [2**30] * 4)
