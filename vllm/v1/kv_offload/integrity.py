@@ -24,6 +24,7 @@ import errno
 import hashlib
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 from vllm.logger import init_logger
 
@@ -34,6 +35,13 @@ XATTR_NAME = "user.vllm_kv_integrity"
 _MAGIC = b"KVMI"
 _VERSION = 1
 _HEADER = struct.Struct("<4sBH16s")  # magic, version, key length, checksum
+
+# Slot checksums hash fixed slices in parallel; hashlib releases the GIL for
+# large buffers.
+_SLICE_BYTES = 1 << 20
+# SHA extensions do not scale past physical cores, so a few workers capture
+# the speedup without crowding the engine's other threads.
+_MAX_SLICE_WORKERS = 4
 
 
 def probe_xattr(directory: str) -> None:
@@ -71,6 +79,41 @@ def block_checksum(key: bytes, payload: bytes | memoryview) -> bytes:
     h.update(len(key).to_bytes(8, "big"))
     h.update(key)
     h.update(payload)
+    return h.digest()[:16]
+
+
+def _sha256(data: memoryview) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def new_slot_checksum_pool() -> ThreadPoolExecutor:
+    """An executor for `slot_checksum`, sized from the usable CPUs."""
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
+    return ThreadPoolExecutor(
+        max_workers=min(cpus, _MAX_SLICE_WORKERS),
+        thread_name_prefix="kv_slot_checksum",
+    )
+
+
+def slot_checksum(
+    key: bytes, payload: bytes | memoryview, pool: ThreadPoolExecutor
+) -> bytes:
+    """Bind an in-memory slot's payload to its key.
+
+    Never persisted, unlike `block_checksum`: the digest of the key and the
+    per-slice digests, hashed on *pool* so a large slot uses several cores.
+    """
+    view = memoryview(payload)
+    slices = [view[i : i + _SLICE_BYTES] for i in range(0, len(view), _SLICE_BYTES)]
+    h = hashlib.sha256()
+    h.update(len(key).to_bytes(8, "big"))
+    h.update(key)
+    for digest in pool.map(_sha256, slices):
+        h.update(digest)
     return h.digest()[:16]
 
 
