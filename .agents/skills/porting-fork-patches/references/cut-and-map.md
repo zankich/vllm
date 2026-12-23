@@ -69,11 +69,11 @@ Before any patch is applied: cut the port branch from the release tag, map the f
   the list numbered and stable for the whole port. Every later reference in the plan should be a
   number from that list, not a paraphrase.
 - Classify each commit before deciding anything:
-  - **upstream cherry-pick**, a fork commit carrying an upstream PR number. Verify with
+    - **upstream cherry-pick**, a fork commit carrying an upstream PR number. Verify with
     `git log <new-tag> --grep='<PR#>'`.
-  - **cohort-sync commit**, exists only to reach a particular upstream tree. Dies on a new base.
-  - **fork-local feature**, the real payload.
-  - **self-cancelling series**, implemented, then reverted. Prove zero residue with grep before
+    - **cohort-sync commit**, exists only to reach a particular upstream tree. Dies on a new base.
+    - **fork-local feature**, the real payload.
+    - **self-cancelling series**, implemented, then reverted. Prove zero residue with grep before
     dropping it.
 - **Absorption is a content question, not a SHA question.** A cherry-picked commit has a fresh SHA
   in the fork, so `merge-base --is-ancestor` will never prove the fork's copy matches upstream's.
@@ -174,7 +174,7 @@ defects found in a deep plan review.
 Every fork commit gets exactly one row, decided at map time:
 
 | Disposition | Meaning |
-|---|---|
+| --- | --- |
 | `DROP-ABSORBED` | Upstream ships the fix. Verify by content, not SHA. |
 | `DROP-SELF-CANCELLED` | The fork reverted it. Prove zero residue by grep. |
 | `DROP-COUPLED` | Existed only to reach an upstream cohort tree. |
@@ -220,11 +220,11 @@ Every fork commit gets exactly one row, decided at map time:
   grep for `alignment|shave|shift` matched sixteen lines of live `alignment_chunk_count` feature
   code, and executed literally it deleted valid coverage for a feature that still existed.
 - **Record a baseline before the first pick, using the exact invocation you will use at the end.**
-  - `pytest` treats a missing path as a *usage error* and runs nothing, so a baseline command that
+    - `pytest` treats a missing path as a *usage error* and runs nothing, so a baseline command that
     names a file absent from stock silently produces an empty result.
-  - `.venv/bin` must be on `PATH` for `python -m pytest` to find `vllm` as a subprocess binary.
+    - `.venv/bin` must be on `PATH` for `python -m pytest` to find `vllm` as a subprocess binary.
     without it the server-booting tests error at spawn and contaminate the baseline.
-  - Fork-only test files do not exist on stock, so the stock baseline cannot see them. Snapshot
+    - Fork-only test files do not exist on stock, so the stock baseline cannot see them. Snapshot
     their collected test names and pass/fail from the old fork worktree and diff against that.
 - **Merging old test files into the new base is a merge, not a checkout.** `git checkout
   <old-tag> -- <testfile>` overwrites upstream's version of a file upstream also changed, silently

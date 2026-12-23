@@ -119,7 +119,7 @@ diff an accurate, reproducible description of the fork.
   exists nowhere on the index is the resolver-backtrack trap above.
 
 - **The verification layer asserts the stamped version at import.** An `import vllm` that asserts
-  the fork version turns a lost or mis-scoped stamp into a failed build instead of an image that
+  the fork version turns a lost or wrongly scoped stamp into a failed build instead of an image that
   reports the base release's version.
 
 ---
@@ -134,7 +134,7 @@ diff an accurate, reproducible description of the fork.
 
 - **Stamp the versioned tag and the moving tag on a canonical build. Do not stamp the moving tag
   on an explicitly named build.** The default path produces `<version>` and the moving tag
-  together. A build invoked with an explicit tag, an rc, an experiment, a local-only variant , 
+  together. A build invoked with an explicit tag, an rc, an experiment, a local-only variant ,
   produces only that tag. A build that stamps the moving tag as a side effect promotes every
   stack that references it on the next recreate, and an experiment build that did that is a
   production change nobody approved.
@@ -229,6 +229,7 @@ cost a release cycle, and each will cost another one if it is not checked by nam
   though the leaks never existed.
 - **The health check whose pattern matches a substring of the failure it is looking for**, so a
   booting engine reads as a dead one.
+
 ---
 
 ## 6. Release gates
