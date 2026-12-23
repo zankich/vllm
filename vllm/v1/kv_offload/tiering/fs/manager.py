@@ -16,7 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, ClassVar
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload import integrity
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -67,6 +68,10 @@ class _JobRecord:
     job: TransferJob
     # Blocks actually read or written; reported as transfer_bytes.
     transferred_blocks: int | None = None
+    # Keys a store left on disk; the cross-check may refuse some of the job's.
+    persisted_keys: list[OffloadKey] | None = None
+    # Keys whose files a load rejected and removed.
+    removed_keys: list[OffloadKey] | None = None
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -149,6 +154,16 @@ class FileSystemTierManager(SecondaryTierManager):
         self._job_records: dict[JobId, _JobRecord] = {}
         # Fatal errors recorded by FS worker threads.
         self._job_errors: dict[JobId, Exception] = {}
+        # Payload path -> (st_dev, st_ino) at store time. A mismatch at load
+        # means the tier's storage was replaced under a live engine. The map
+        # grows with every stored path for the process lifetime.
+        self._storage_ids: dict[str, tuple[int, int]] = {}
+        # Optional (key, payload) -> bool | None check against the primary
+        # tier's recorded checksums, set by the tiering manager. False refuses
+        # the write, None cannot judge and proceeds.
+        self._store_cross_check: (
+            Callable[[OffloadKey, bytes | memoryview], bool | None] | None
+        ) = None
 
         self._block_size: int = self.block_size_bytes
 
@@ -186,6 +201,11 @@ class FileSystemTierManager(SecondaryTierManager):
                 root_dir,
                 tier_type,
             )
+        # Integrity records ride user.* xattrs on the payload files. A tier
+        # that cannot write must not write, and may sit on a read-only mount
+        # where the probe would fail.
+        if self.access_mode.can_write:
+            integrity.probe_xattr(root_dir)
 
         self._pool: DualQueueThreadPool[JobId] = DualQueueThreadPool(
             n_read_threads,
@@ -214,15 +234,55 @@ class FileSystemTierManager(SecondaryTierManager):
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
-            record.transferred_blocks = batch_store_block(
-                paths,
+            # Records are minted only for files this job creates: the payload
+            # write skips existing files, and a record minted over one would
+            # bind bytes that never reached it.
+            fresh = [not os.path.exists(p) for p in paths]
+            view = self._primary_kv_view.cast("B")
+            sel = [
+                i
+                for i in range(len(paths))
+                if not fresh[i] or self._passes_cross_check(keys[i], view, offsets[i])
+            ]
+            written = batch_store_block(
+                [paths[i] for i in sel],
                 self._primary_kv_view,
-                offsets,
+                [offsets[i] for i in sel],
                 self._block_size,
                 self._use_o_direct,
             )
+            for i in sel:
+                if fresh[i]:
+                    integrity.write_record(
+                        paths[i],
+                        bytes(keys[i]),
+                        view[offsets[i] : offsets[i] + self._block_size],
+                    )
+                try:
+                    st = os.stat(paths[i])
+                except OSError:
+                    continue
+                self._storage_ids[paths[i]] = (st.st_dev, st.st_ino)
+            record.transferred_blocks = written
+            record.persisted_keys = [keys[i] for i in sel]
 
         self._pool.enqueue_store(job_id, 1, [store_task])
+
+    def _passes_cross_check(
+        self, key: OffloadKey, view: memoryview, offset: int
+    ) -> bool:
+        """Refuse bytes that no longer match the primary tier's record."""
+        if self._store_cross_check is None:
+            return True
+        payload = view[offset : offset + self._block_size]
+        if self._store_cross_check(key, payload) is False:
+            logger.warning(
+                "cascade cross-check rejected %s: bytes diverged from the "
+                "primary tier's recorded checksum",
+                self.file_mapper.get_file_name(key),
+            )
+            return False
+        return True
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -248,14 +308,82 @@ class FileSystemTierManager(SecondaryTierManager):
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
+            # Keys whose payload files this job rejects and removes.
+            removed: list[OffloadKey] = []
             try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
+                # A missing or foreign record, or a payload whose storage
+                # identity changed, rejects the whole job before any read.
+                # Only a tier that can write removes files. A file that is
+                # absent ends the batch there: the verified prefix still loads
+                # and is kept, as for any block that fails to open.
+                n = len(paths)
+                for i, (path, k) in enumerate(zip(paths, keys)):
+                    try:
+                        stored = integrity.read_record(path)
+                    except FileNotFoundError:
+                        n = i
+                        break
+                    if stored is None or stored[0] != bytes(k):
+                        if self.access_mode.can_write:
+                            integrity.remove_block(path, "record")
+                            removed.append(k)
+                        raise OSError(f"integrity record missing or foreign for {path}")
+                    try:
+                        st = os.stat(path)
+                    except OSError as exc:
+                        raise OSError(f"payload vanished under load: {path}") from exc
+                    known = self._storage_ids.get(path)
+                    if known is not None and known != (st.st_dev, st.st_ino):
+                        # The storage behind the tier's in-memory state was
+                        # replaced, so none of that state is trustworthy.
+                        self._storage_ids.clear()
+                        integrity.remove_block(path, "storage-id")
+                        removed.append(k)
+                        raise OSError(f"storage identity changed for {path}")
+                load_failure: OSError | None = None
+                if n:
+                    try:
+                        batch_load_block(
+                            paths[:n],
+                            self._primary_kv_view,
+                            offsets[:n],
+                            self._block_size,
+                            self._use_o_direct,
+                        )
+                    except OSError as exc:
+                        load_failure = exc
+                # Post-check every block that was read, including the prefix
+                # of a batch that failed partway: its bytes must match the
+                # record before it is kept.
+                loaded = (
+                    n
+                    if load_failure is None
+                    else getattr(load_failure, "num_succeeded", 0)
                 )
+                view = self._primary_kv_view.cast("B")
+                for i, (path, k, offset) in enumerate(
+                    zip(paths[:loaded], keys[:loaded], offsets[:loaded])
+                ):
+                    stored = integrity.read_record(path)
+                    if stored is None or stored != (
+                        bytes(k),
+                        integrity.block_checksum(
+                            bytes(k), view[offset : offset + self._block_size]
+                        ),
+                    ):
+                        if self.access_mode.can_write:
+                            integrity.remove_block(path, "mismatch")
+                            removed.append(k)
+                        failure = OSError(f"integrity checksum mismatch for {path}")
+                        # Blocks before this one verified and are kept.
+                        failure.num_succeeded = i  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                        raise failure
+                if load_failure is not None:
+                    raise load_failure
+                if n < len(paths):
+                    absent = FileNotFoundError(f"payload missing: {paths[n]}")
+                    absent.num_succeeded = n  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                    raise absent
                 record.transferred_blocks = len(paths)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
@@ -263,6 +391,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # write precedes task_done, so the scheduler reads it safely
                 # under the GIL once the finished queue hands back this job.
                 record.transferred_blocks = getattr(exc, "num_succeeded", 0)
+                record.removed_keys = removed
                 # Surfaces errno (e.g. EMFILE "Too many open files") for both
                 # the C and Python load paths.
                 logger.debug(
@@ -295,13 +424,16 @@ class FileSystemTierManager(SecondaryTierManager):
 
             if (not record.job.is_promotion) and finished.success:
                 # Successful store makes previously absent keys known-present.
-                store_keys = record.job.keys
+                # A key the cross-check refused never reached the tier, so it
+                # is neither marked present nor announced as stored.
+                store_keys = record.persisted_keys
+                assert store_keys is not None
                 self._lookup_manager.mark_present(store_keys)
                 if self.events is not None and store_keys:
                     req_ctx = record.job.req_context
                     self.events.append(
                         OffloadingEvent(
-                            keys=list(store_keys),
+                            keys=store_keys,
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
@@ -322,6 +454,16 @@ class FileSystemTierManager(SecondaryTierManager):
                 failed = load_keys[block_count:]
 
                 self._lookup_manager.mark_miss(failed)
+                if record.removed_keys and self.events is not None:
+                    # Corruption removals are never expected evictions.
+                    self.events.append(
+                        OffloadingEvent(
+                            keys=record.removed_keys,
+                            medium=self.medium,
+                            removed=True,
+                            locality=self.locality,
+                        )
+                    )
                 results.append(
                     JobResult(
                         job_id=finished.job_id,

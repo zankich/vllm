@@ -474,6 +474,14 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+
+        # Tiers that declare the cascade cross-check slot verify the bytes
+        # they persist against the primary tier's recorded checksums.
+        verify = self.primary_tier.verify_stored_slot
+        for tier in self.secondary_tiers:
+            if hasattr(tier, "_store_cross_check"):
+                tier._store_cross_check = verify  # ty: ignore[invalid-assignment]
+
         self._offloading_parent = offloading_parent
         # Requests whose async probes resolved and that should be re-looked-up
         # at the next safe point. Filled by ParentManager.refresh_request from
