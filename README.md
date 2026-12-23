@@ -2,8 +2,8 @@
 <!-- fork-preamble-start -->
 # zankich/vllm: fork of vllm-project/vllm
 
-Fork of vLLM carrying model-specific enablement and fixes (Qwen3.8-27B,
-Qwen3.8-Flash-Next, Mistral 5, Gemma-4) plus cross-model patches for
+Fork of vLLM carrying model-specific enablement and fixes
+(Qwen3.8-Flash-Next, Mistral 5, Gemma-4) plus cross-model patches for
 KV-offload integrity and restore correctness, HiSparse under pipeline
 parallelism, FP8 KV serving on SM80-class GPUs and fixes to the upstream
 Anthropic `/v1/messages` endpoint. Upstream vLLM is excellent; this fork
@@ -71,6 +71,7 @@ Apply to every model this fork serves.
 | `hisparse: snapshot hot-buffer counters every second instead of every 2000 calls` | at a few steps per second most stats intervals held no snapshot, so the hit, miss and transfer counters read zero | fork-local | carried, GPU check pending |
 | `offloading connector: offload every device prefix group under HiSparse` | the connector stored only the indexer group. On hybrid models the linear-attention state groups were then lost once evicted, which capped every prefix hit at the shortest group. It now stores every prefix-cacheable group that lives on the device | upstream PR [#73372](https://github.com/vllm-project/vllm/pull/73372) | carried, GPU check pending |
 | `offloading connector: overlay HiSparse groups in one CPU chunk row` | a CPU chunk holds the blocks of one group, but its row was as wide as all offloaded groups together. The row is now as wide as the largest group's share on any stage, so the CPU tier holds more chunks and the scheduler and the workers agree on the size with uneven stages. With `blocks_per_chunk` above 1 this changes the byte order inside a chunk | fork-local | carried, GPU check pending |
+| `offloading connector: name the HiSparse row layout in the storage namespace` | prevents two deployments that lay out a chunk differently, for example with another split of layers over the pipeline stages, from sharing a storage directory and restoring another layer's bytes. Under HiSparse without `canonical_layout` the directory name of the fs and object tiers now covers the row layout, so directories written before this change are not reused and can be deleted. Every other directory keeps its name | fork-local | new |
 
 ### Serving, loading and communication
 
@@ -114,9 +115,9 @@ message with every turn and make the thinking budget work.
 
 | commits | what they do | origin | status |
 | --- | --- | --- | --- |
-| `Score the FP8 DSA indexer on SM8x with the SM80 CuTe DSL logits`, `Allow Mistral 5 on SM8x with a 16-bit KV cache`, `Support the Mistral 5 fp8_ds_mla KV cache on SM8x` and two test commits | DeepGEMM has no SM8x kernels for the sparse indexer and Triton has no FP8 E4M3 below SM89. The indexer now scores on the SM80 CuTe DSL kernel there, and the Mistral 5 kernels encode and decode E4M3 with integer operations that match the SM89 conversions bit for bit. Both a 16-bit and an `fp8_ds_mla` KV cache serve. On SM8x the indexer supports the FP8 index cache only, without candidate blocks or context parallelism | fork-local | carried, GPU check pending |
-| `Keep inline system turns that close themselves in /v1/messages`, `Render a Mistral system message after a turn as a user turn` | a system message in the middle of a conversation was merged into the leading system prompt, so every per-turn reminder changed the prompt prefix and missed the prefix cache. It now stays in place for Mistral tokenizers that render it as its own block. `mistral_common` rejects a system message right after an assistant or tool message, so that one renders as a user turn at its position | fork-local | carried |
-| `Match Mistral reasoning markers by special token ID` and one test commit | the Mistral tokenizer encodes `[THINK]` and `[/THINK]` as literal text, so the reasoning config held token IDs that never appear in a request and `thinking_token_budget` had no effect. The markers now map to their special token IDs | fork-local, upstream has [#76178](https://github.com/vllm-project/vllm/pull/76178), [#75145](https://github.com/vllm-project/vllm/pull/75145) and [#64372](https://github.com/vllm-project/vllm/pull/64372) open for the same bug | carried, dropped once upstream takes one |
+| `[Model] Score the FP8 DSA indexer on SM8x with the SM80 CuTe DSL logits`, `[Model] Allow Mistral 5 on SM8x with a 16-bit KV cache`, `[Test] Assert the Mistral 5 MXFP4 expert backend resolves to Marlin on SM86`, `[Model] Support the Mistral 5 fp8_ds_mla KV cache on SM8x`, `[Test] Compare Mistral 5 FP8 and BF16 sparse MQA on order-exact inputs` | DeepGEMM has no SM8x kernels for the sparse indexer and Triton has no FP8 E4M3 below SM89. The indexer now scores on the SM80 CuTe DSL kernel there, and the Mistral 5 kernels encode and decode E4M3 with integer operations that match the SM89 conversions bit for bit. Both a 16-bit and an `fp8_ds_mla` KV cache serve. On SM8x the indexer supports the FP8 index cache only, without candidate blocks or context parallelism | fork-local | carried, GPU check pending |
+| `[Frontend] Keep inline system turns that close themselves in /v1/messages`, `[Frontend] Render a Mistral system message after a turn as a user turn` | a system message in the middle of a conversation was merged into the leading system prompt, so every per-turn reminder changed the prompt prefix and missed the prefix cache. It now stays in place for Mistral tokenizers that render it as its own block. `mistral_common` rejects a system message right after an assistant or tool message, so that one renders as a user turn at its position | fork-local | carried |
+| `[Bugfix] Match Mistral reasoning markers by special token ID`, `[Test] Pin the Mistral reasoning config test to one tokenizer` | the Mistral tokenizer encodes `[THINK]` and `[/THINK]` as literal text, so the reasoning config held token IDs that never appear in a request and `thinking_token_budget` had no effect. The markers now map to their special token IDs | fork-local, upstream has [#76178](https://github.com/vllm-project/vllm/pull/76178), [#75145](https://github.com/vllm-project/vllm/pull/75145) and [#64372](https://github.com/vllm-project/vllm/pull/64372) open for the same bug | carried, dropped once upstream takes one |
 
 ## Gemma-4 patches
 

@@ -24,11 +24,13 @@ ARG FORK_VERSION
 
 # Step 2: apply the fork patches. The diff carries vllm/ source
 # changes only. The install path is derived from the vllm package
-# spec, which locates the package without importing it.
+# spec, which locates the package without importing it. The bytecode
+# the base compiled for the patched modules is stale, so it goes.
 COPY forks/v0.36.0z-nightly.patch /tmp/v0.36.0z-nightly.patch
 RUN SITE="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).parent.parent)')" \
     && cd "$SITE" \
     && patch -p1 --fuzz=0 < /tmp/v0.36.0z-nightly.patch \
+    && sed -nE 's|^\+\+\+ b/(.*)/([^/]+)\.py$|\1/__pycache__/\2.cpython-314.pyc|p' /tmp/v0.36.0z-nightly.patch | xargs rm -f \
     && rm /tmp/v0.36.0z-nightly.patch
 
 # Step 2.5: replace the packaged vllm-rs, which /usr/local/bin/vllm-rs
@@ -155,6 +157,10 @@ checks = [
     # Offloading connector.
     (f"{CONNECTOR}/offloading/scheduler.py", "def restore_accounting_summary"),
     (f"{CONNECTOR}/offloading/common.py", "failed_loads"),
+    (f"{CONNECTOR}/offloading/config.py", "not group.host_resident"),
+    (f"{CONNECTOR}/offloading/config.py", "row_layout"),
+    (f"{CONNECTOR}/offloading/worker.py", "hisparse_host_num_blocks"),
+    ("v1/kv_offload/file_mapper.py", "row_layout"),
 ]
 missing = [
     f"vllm/{path}: {text!r}"
