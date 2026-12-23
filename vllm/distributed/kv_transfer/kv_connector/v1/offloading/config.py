@@ -210,6 +210,7 @@ def build_offloading_config(
         )
     )
 
+    canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
     worker_kv_bytes_per_block = 0
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
     if (
@@ -221,9 +222,24 @@ def build_offloading_config(
         # with the largest blocks, so their chunk counts and row layouts match.
         worker_kv_bytes_per_block = kv_cache_config.max_stage_bytes_per_block
     elif kv_cache_config.num_blocks > 0:
-        worker_kv_bytes_per_block = sum(
-            group.page_size_bytes for _, group in selected_groups
-        )
+        if canonical_layout:
+            # Canonical pages are mapped per layer, side by side in the row.
+            worker_kv_bytes_per_block = sum(
+                group.page_size_bytes for _, group in selected_groups
+            )
+        else:
+            # HiSparse device groups overlay one pool block and a chunk holds one
+            # group's blocks: size the row by the largest group's share of any
+            # stage, so the scheduler and every worker agree.
+            worker_kv_bytes_per_block = max(
+                (
+                    stage_groups[group_id].page_size_bytes
+                    for stage in kv_cache_config.pipeline_stages
+                    for stage_groups in [kv_cache_config.stage_groups(stage.layers)]
+                    for group_id, _ in selected_groups
+                ),
+                default=max(group.page_size_bytes for _, group in selected_groups),
+            )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,
@@ -232,8 +248,6 @@ def build_offloading_config(
     replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
         vllm_config, kv_tp_replicas
     )
-
-    canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
 
     # Only canonical pages can be parallelism-invariant: they are
     # topology-free, so every config whose mappings derive portable, group by
