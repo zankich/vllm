@@ -246,13 +246,13 @@ Requirements and limitations:
 
 ## CPU cache occupancy metrics
 
-The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
+The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer or a waiting request's committed load plan pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
 
 | Prometheus metric | Numerator | What it measures |
 | --- | --- | --- |
-| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks pinned by in-flight stores and loads | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
+| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks pinned by in-flight stores and loads, and by committed load plans | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
 | `vllm:kv_offload_cpu_cache_write_usage_perc` | Chunks pinned by in-flight stores | The store half of the gauge above. |
-| `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks pinned by in-flight loads | The load half of the gauge above. |
+| `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks pinned by in-flight loads, and by the committed load plans of requests that have not started to load | The load half of the gauge above. |
 | `vllm:kv_offload_cpu_cache_resident_perc` | Allocated chunks minus free chunks | How full the tier is, whatever the chunks are doing: 1.0 means every chunk slot holds KV. |
 | `vllm:kv_offload_cpu_cache_retained_perc` | Resident chunks that carry a live lease | The share leases keep alive. It is a subset of the resident share, so subtracting it gives the room an unleased store can still claim. |
 
