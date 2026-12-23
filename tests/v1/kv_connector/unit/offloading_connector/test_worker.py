@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
+import mmap
+import uuid
 from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -16,14 +20,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -1270,3 +1280,343 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def _overlaid_hisparse_config() -> KVCacheConfig:
+    """Two indexer layers and one Mamba layer overlaid in one HiSparse pool
+    block, whose stride is rounded up past the largest group, beside a host
+    pool."""
+    indexer_spec = AttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=HEAD_SIZE, dtype=DTYPE
+    )
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((BLOCK_SIZE, HEAD_SIZE),), dtypes=(DTYPE,)
+    )
+    page = indexer_spec.page_size_bytes
+    block_stride = 2 * page + 192
+    host = make_kv_cache_group(["source"], indexer_spec, host_resident=True)
+    indexer = make_kv_cache_group(
+        ["indexer0", "indexer1"],
+        indexer_spec,
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
+    mamba = make_kv_cache_group(
+        ["mamba0"],
+        mamba_spec,
+        MambaManager,
+        MambaManager.config(enable_prefix_caching=True),
+    )
+    return KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=NUM_BLOCKS * page,
+                layers=["source"],
+                layer_stride=NUM_BLOCKS * page,
+                block_stride=page,
+                host_resident=True,
+            ),
+            KVCacheTensor(
+                size=NUM_BLOCKS * block_stride,
+                layers=["indexer0", "indexer1"],
+                layer_stride=page,
+                block_stride=block_stride,
+            ),
+            KVCacheTensor(
+                size=NUM_BLOCKS * block_stride,
+                layers=["mamba0"],
+                layer_stride=mamba_spec.page_size_bytes,
+                block_stride=block_stride,
+            ),
+        ],
+        kv_cache_groups=[host, indexer, mamba],
+        hisparse_host_num_blocks=NUM_BLOCKS,
+    )
+
+
+def _allocate_hisparse_kv_caches(kv_cache_config: KVCacheConfig) -> KVCacheViews:
+    """Allocate a planned HiSparse config's device and host pools on the CPU."""
+    from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
+
+    host_pool = MagicMock()
+    host_pool.allocate.side_effect = lambda size: torch.zeros(size, dtype=torch.int8)
+    return allocate_hisparse_kv_caches(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.BLNHC,
+        [group.block_size for group in kv_cache_config.kv_cache_groups],
+        host_pool,
+    )
+
+
+def test_register_hisparse_groups_overlay_one_region():
+    """HiSparse device groups overlay one pool block from byte 0: each group
+    offloads its own span of the block through one region whose width is the
+    CPU chunk row, and row b of the region is block b of the pool."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _make_vllm_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    kv_cache_config = _overlaid_hisparse_config()
+    _, indexer, mamba = kv_cache_config.kv_cache_groups
+    assert indexer.page_size_bytes > mamba.page_size_bytes
+    kv_caches = _allocate_hisparse_kv_caches(kv_cache_config)
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    (region,) = canonical.tensors
+    row = build_offloading_config(
+        _make_vllm_config(), kv_cache_config
+    ).worker_kv_bytes_per_block
+    block_stride = kv_cache_config.kv_cache_tensors[1].block_stride
+    assert row == indexer.page_size_bytes
+    assert region.page_size_bytes == row
+    assert region.tensor.shape == (NUM_BLOCKS, row)
+    assert region.tensor.stride() == (block_stride, 1)
+    assert canonical.group_data_refs == [
+        [CanonicalKVCacheRef(0, indexer.page_size_bytes)],
+        [CanonicalKVCacheRef(0, mamba.page_size_bytes)],
+    ]
+    region.tensor[3] = 1
+    blocks = kv_caches.memory.base_tensors[0].view(NUM_BLOCKS, block_stride)
+    assert (blocks[3, :row] == 1).all()
+    assert not blocks[3, row:].any()
+    assert not blocks[:3].any() and not blocks[4:].any()
+
+
+def test_hisparse_canonical_layout_keeps_layer_regions():
+    """Canonical pages are mapped per layer, so under canonical_layout each
+    layer keeps its region and the row holds them side by side."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _make_vllm_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    kv_cache_config = _overlaid_hisparse_config()
+    kv_caches = _allocate_hisparse_kv_caches(kv_cache_config)
+    worker, offloading_spec = _make_worker(kv_cache_config, canonical_layout=True)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    refs = [ref for group_refs in canonical.group_data_refs for ref in group_refs]
+    row = build_offloading_config(
+        _make_vllm_config(extra_config={"canonical_layout": True}), kv_cache_config
+    ).worker_kv_bytes_per_block
+    assert [ref.tensor_idx for ref in refs] == [0, 1, 2]
+    assert row == sum(ref.mapping.canonical_page_size_bytes for ref in refs)
+
+
+@pytest.mark.parametrize("num_stages", [1, 2])
+def test_register_hisparse_qfn_workers_fit_the_chunk_row(monkeypatch, num_stages):
+    """On the QFN shape each Mamba state is its own group, so a pipeline stage
+    holds offloaded groups it has no layer of. Every worker registers such a
+    group with no transfer, and its one region is the chunk row the scheduler
+    sizes for all stages."""
+    from tests.v1.core.utils import qfn_hisparse_workers
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _plan_hisparse_stages,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+        get_offloading_group_ids,
+    )
+
+    vllm_config, configs = _plan_hisparse_stages(
+        monkeypatch,
+        num_stages,
+        lambda vllm_config: qfn_hisparse_workers(vllm_config, num_stages),
+    )
+    *workers, scheduler_kv_cache_config = configs
+    row = build_offloading_config(
+        vllm_config, scheduler_kv_cache_config
+    ).worker_kv_bytes_per_block
+
+    for kv_cache_config in workers[::2]:
+        groups = [
+            kv_cache_config.kv_cache_groups[group_id]
+            for group_id in get_offloading_group_ids(kv_cache_config)
+        ]
+        assert any(not group.layer_names for group in groups) == (num_stages == 2)
+        kv_caches = _allocate_hisparse_kv_caches(kv_cache_config)
+        assert len(kv_caches.memory.segments) > 1
+        worker, offloading_spec = _make_worker(kv_cache_config)
+        worker.register_kv_caches(kv_caches)
+
+        canonical = offloading_spec.get_worker.call_args[0][0]
+        assert all(tensor.page_size_bytes <= row for tensor in canonical.tensors)
+        (region,) = canonical.tensors
+        assert region.page_size_bytes == row
+        assert canonical.group_data_refs == [
+            [CanonicalKVCacheRef(0, group.page_size_bytes)] if group.layer_names else []
+            for group in groups
+        ]
+
+
+def _hisparse_workers(vllm_config, shape: str):
+    """The TP2 workers of each HiSparse shape the round trip covers."""
+    from tests.v1.core.utils import (
+        mamba_layer,
+        qfn_hisparse_workers,
+        qsa_hisparse_stage,
+        with_hisparse_derived_layers,
+    )
+
+    if shape.startswith("qfn"):
+        return qfn_hisparse_workers(vllm_config, 2 if shape == "qfn_pp2" else 1)
+    # The Mamba group's page packs several indexer pages, so the two groups have
+    # different block sizes. States of 250 do not fill whole indexer pages.
+    mamba_layers = [[], []] if shape == "indexer_only_pp2" else [[4, 5], [6]]
+    state_size = 250 if shape == "uneven_pages_pp2" else 256
+    workers = [
+        with_hisparse_derived_layers(vllm_config, layers)
+        for host_layers, mamba in zip([[0, 1], [2]], mamba_layers)
+        for layers in qsa_hisparse_stage(
+            host_layers, mamba_layers=mamba, mamba_state_size=state_size
+        )
+    ]
+    for layers in workers:
+        for name, layer in layers.items():
+            if name.endswith("linear_attn"):
+                layers[name] = mamba_layer(layer.spec, enable_prefix_caching=True)
+    return workers
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["qfn", "qfn_pp2", "indexer_only_pp2", "mixed_block_sizes_pp2", "uneven_pages_pp2"],
+)
+def test_hisparse_chunks_round_trip(monkeypatch, shape: str):
+    """A stored chunk holds exactly its group's span of each block, inside the
+    chunk row the scheduler sizes, and a load writes the same bytes back at the
+    same offsets of the destination blocks and nowhere else."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _plan_hisparse_stages,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+        get_offloading_group_ids,
+    )
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+    from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+    from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    def copy_now(batch: CopyBatch, num_ops: int) -> None:
+        for src, dst, size in zip(
+            batch.src_ptrs[:num_ops], batch.dst_ptrs[:num_ops], batch.sizes[:num_ops]
+        ):
+            ctypes.memmove(int(dst), int(src), int(size))
+
+    engine = MagicMock(spec=CopyEngine)
+    engine.new_stream.return_value = MagicMock(spec=CopyStream)
+    engine.new_stream.return_value.submit.side_effect = copy_now
+    engine.new_batch.side_effect = lambda n: CopyBatch(
+        np.zeros(n, np.uint64), np.zeros(n, np.uint64), np.zeros(n, np.int64)
+    )
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.create_copy_engine.return_value = engine
+
+    blocks_per_chunk = 2
+    vllm_config, configs = _plan_hisparse_stages(
+        monkeypatch,
+        2 if shape.endswith("pp2") else 1,
+        lambda vllm_config: _hisparse_workers(vllm_config, shape),
+    )
+    (row,) = {
+        build_offloading_config(vllm_config, c).worker_kv_bytes_per_block
+        for c in configs
+    }
+    for kv_cache_config in configs[:-1:2]:
+        group_ids = get_offloading_group_ids(kv_cache_config)
+        groups = [kv_cache_config.kv_cache_groups[i] for i in group_ids]
+        block_sizes = {group.block_size for group in groups}
+        assert (len(block_sizes) > 1) == (
+            shape in ("mixed_block_sizes_pp2", "uneven_pages_pp2")
+        )
+        kv_caches = _allocate_hisparse_kv_caches(kv_cache_config)
+        connector_worker, offloading_spec = _make_worker(kv_cache_config)
+        connector_worker.register_kv_caches(kv_caches)
+        canonical = offloading_spec.get_worker.call_args[0][0]
+        (tensor,) = canonical.tensors
+        width = tensor.page_size_bytes
+        assert width <= row
+
+        # One chunk per group between two guard chunks.
+        region = SharedOffloadRegion(
+            engine_id=uuid.uuid4().hex,
+            num_chunks=len(groups) + 2,
+            rank=0,
+            kv_bytes_per_chunk=round_up(row * blocks_per_chunk, mmap.PAGESIZE),
+            cpu_page_size=row * blocks_per_chunk,
+            unlink_owner=True,
+            private=True,
+        )
+        worker = CPUOffloadingWorker(
+            LocalCPUEndpoint(
+                kv_caches=canonical,
+                blocks_per_chunk=blocks_per_chunk,
+                num_cpu_chunks=region.num_chunks,
+                mmap_region=region,
+                runtime=runtime,
+            )
+        )
+        chunks = CPULoadStoreSpec(list(range(1, len(groups) + 1)))
+
+        src_blocks = list(range(1, len(groups) * blocks_per_chunk + 1))
+        dst_blocks = src_blocks[::-1]
+        src_ptrs, dst_ptrs = [
+            resolve_device_pointers(
+                GPULoadStoreSpec(
+                    block_ids,
+                    group_sizes=[blocks_per_chunk] * len(groups),
+                    block_indices=[0] * len(groups),
+                ),
+                canonical,
+            )
+            for block_ids in (src_blocks, dst_blocks)
+        ]
+
+        device, host = kv_caches.memory.base_tensors
+        blocks = device.view(kv_cache_config.num_blocks, -1)
+        blocks.random_(1, 127)
+        stored = blocks.clone()
+        assert worker.submit_store(1, src_ptrs, chunks)
+
+        cpu = torch.frombuffer(region.create_kv_memoryview(), dtype=torch.int8)
+        expected_cpu = torch.zeros(
+            region.num_chunks, region._row_stride, dtype=torch.int8
+        )
+        expected_blocks = torch.zeros_like(blocks)
+        for i, block_id in enumerate(src_blocks):
+            chunk, slot = divmod(i, blocks_per_chunk)
+            group = groups[chunk]
+            spans = [
+                span
+                for name in group.layer_names
+                for span in kv_caches.memory.layer_spans[name]
+            ]
+            # The layers' pages tile the group's span of the block.
+            assert sum(span.length for span in spans) == group.page_size_bytes
+            for span in spans:
+                assert span.offset + span.length <= group.page_size_bytes
+                page = slice(span.offset, span.offset + span.length)
+                payload = stored[block_id, page]
+                expected_cpu[chunk + 1, slot * width :][page] = payload
+                expected_blocks[dst_blocks[i], page] = payload
+        assert torch.equal(cpu.view_as(expected_cpu), expected_cpu)
+
+        blocks.zero_()
+        assert worker.submit_load(2, chunks, dst_ptrs)
+        assert torch.equal(blocks, expected_blocks)
+        assert not host.any()
+        del cpu
+        worker.shutdown()

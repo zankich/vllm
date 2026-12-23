@@ -141,19 +141,45 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. Offload the whole slot as one transfer region.
+        # slots of the only segment: offload the whole slot. HiSparse device groups
+        # overlay one pool block, which a block ID gives to one group at a time:
+        # offload each group's span of it, none for a group this pipeline stage
+        # holds no layer of. Either way, use one transfer region.
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
-        if len(segments) == 1 and len(pages) > 1:
-            (segment,) = segments
-            stride = segment.block_stride
-            packed = memory.span_view(
-                segment, kv_cache_config.pool_num_blocks(segment.pool)
+        region: KVCacheBlockSpan | None = None
+        widths: list[int] = []
+        if (
+            kv_cache_config.hisparse_host_num_blocks is not None
+            and not self.spec.config.canonical_layout
+        ):
+            selected_groups = [
+                kv_cache_config.kv_cache_groups[i] for i in selected_group_ids
+            ]
+            widths = [
+                max(
+                    (
+                        span.offset + span.length
+                        for layer_name in group.layer_names
+                        for span in memory.layer_spans[layer_name]
+                    ),
+                    default=0,
+                )
+                for group in selected_groups
+            ]
+            if pages:
+                region = next(iter(pages))._replace(offset=0, length=max(widths))
+        elif len(segments) == 1 and len(pages) > 1:
+            (region,) = segments
+            widths = [region.length] * len(selected_group_ids)
+        if region is not None:
+            tensor = memory.span_view(
+                region, kv_cache_config.pool_num_blocks(region.pool)
             )
             self._init_worker(
                 CanonicalKVCaches(
-                    [CanonicalKVCacheTensor(packed, stride)],
-                    [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
+                    [CanonicalKVCacheTensor(tensor, region.length)],
+                    [[CanonicalKVCacheRef(0, w)] if w else [] for w in widths],
                 )
             )
             return
