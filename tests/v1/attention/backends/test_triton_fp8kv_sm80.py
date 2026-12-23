@@ -23,7 +23,11 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     _is_supported_kv_cache_dtype,
 )
-from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVQuantMode,
+    get_kv_quant_mode,
+)
 
 _IS_SUB_SM89_CUDA = (
     current_platform.is_cuda() and not current_platform.has_device_capability(89)
@@ -278,7 +282,76 @@ def test_triton_backend_keeps_default_dtype_on_sm89_plus():
         )
 
 
-def test_int4_per_token_head_init_survives_fp8_gate_hoist(monkeypatch):
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize(
+    ("cap", "stored"), [(86, torch.float8_e5m2), (90, torch.float8_e4m3fn)]
+)
+def test_stored_fp8_format_follows_the_capability(cap, kv_cache_dtype, stored):
+    """The cache is written and read in the format the device compiles, whichever
+    fp8 format is configured."""
+    from vllm.v1.attention.ops import triton_reshape_and_cache_flash as store
+
+    capture = _KernelCapture()
+    cache = torch.zeros(1, 16, 1, 8, dtype=torch.uint8)
+    kv = torch.zeros(4, 1, 8, dtype=torch.bfloat16)
+    with (
+        patch.object(store, "current_platform", _FakePlatform(cap)),
+        patch.object(store, "reshape_and_cache_kernel_flash", capture),
+        patch.object(torch.cuda, "get_device_capability", return_value=(cap // 10, 0)),
+    ):
+        store.triton_reshape_and_cache_flash(
+            kv, kv, cache, cache.clone(), torch.arange(4), kv_cache_dtype, None, None
+        )
+    assert capture.kwargs is not None
+    assert capture.kwargs["key_cache_ptr"].dtype == stored
+    assert capture.kwargs["value_cache_ptr"].dtype == stored
+    assert _construct_impl(kv_cache_dtype, cap=cap).fp8_dtype == stored
+
+
+@pytest.mark.parametrize(
+    ("cap", "kv_cache_dtype", "stored"),
+    [
+        (86, "fp8", "fp8_e5m2"),
+        (86, "fp8_e4m3", "fp8_e5m2"),
+        (86, "fp8_e5m2", "fp8_e5m2"),
+        (86, "bfloat16", None),
+        (86, "int8_per_token_head", None),
+        (89, "fp8", None),
+        (89, "fp8_e5m2", None),
+    ],
+)
+def test_triton_spec_names_e5m2_storage(cap, kv_cache_dtype, stored):
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+    )
+    with patch(
+        "vllm.v1.attention.backends.triton_attn.current_platform", _FakePlatform(cap)
+    ):
+        customized = TritonAttentionBackend.customize_spec(spec)
+    assert getattr(customized, "cache_dtype_str", None) == stored
+    if stored is None:
+        assert type(customized) is AttentionSpec
+    else:
+        assert customized.page_size_bytes == spec.page_size_bytes
+
+
+@pytest.mark.parametrize(
+    ("cap", "kv_cache_dtype", "logged"),
+    [(86, "fp8_e4m3", True), (86, "fp8", False), (89, "fp8_e4m3", False)],
+)
+def test_explicit_e4m3_stored_as_e5m2_is_logged(cap, kv_cache_dtype, logged):
+    with patch("vllm.v1.attention.backends.triton_attn.logger") as logger:
+        _construct_impl(kv_cache_dtype, cap=cap)
+    assert logger.warning_once.called == logged
+
+
+def test_int4_per_token_head_init_passes_the_fp8_gate(monkeypatch):
     calls = []
     monkeypatch.setattr(
         "vllm.v1.attention.ops.int4_per_token_head.init_rht_signs",
@@ -571,7 +644,7 @@ def test_fp8_prefill_on_sm89_keeps_default_launch(head_size):
 
 
 @pytest.mark.parametrize("cap", [80, 86])
-def test_fp8_large_head_prefill_keeps_fork_launch_past_the_tuned_selector(cap):
+def test_fp8_large_head_prefill_keeps_capped_launch_past_the_tuned_selector(cap):
     """A prefill large enough for upstream's tuned large-head launch still
     gets the sub-SM89 FP8 stage cap and halved tile."""
     kwargs = _launch_prefill_below_sm89(
@@ -584,7 +657,7 @@ def test_fp8_large_head_prefill_keeps_fork_launch_past_the_tuned_selector(cap):
 
 
 @pytest.mark.parametrize("cap", [80, 86])
-def test_fp8_sliding_window_prefill_keeps_fork_launch_past_the_tuned_selector(cap):
+def test_fp8_sliding_window_prefill_keeps_capped_launch_past_the_tuned_selector(cap):
     """A Gemma 4 sliding-window head of 256 reaches the tuned launch without a
     large prefill; FP8 KV below SM89 keeps the stage cap and default tile."""
     from vllm.v1.attention.ops import triton_unified_attention as tua
