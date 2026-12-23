@@ -3,7 +3,9 @@
 import contextlib
 import ctypes
 import errno
+import fcntl
 import functools
+import glob
 import mmap
 import os
 import shutil
@@ -55,6 +57,170 @@ _MIN_SEGMENT_BYTES = 1 << 30
 # Split the shared region into this many shm files so workers pre-fault them
 # in parallel (page-cache inserts are serialized per file).
 REGION_SEGMENTS = 32
+
+_REGLOCK_SUFFIX = ".reglock"
+# A zero-length region file or a registration lock file younger than this may
+# belong to an engine that is starting.
+_MIN_ORPHAN_AGE_S = 90
+
+
+def _hold_shared_lock(fd: int, path: str) -> bool:
+    """Mark the region live for as long as the fd is open, and return whether the
+    fd is still the file the path names.
+
+    Every opener holds this shared lock on the region's first file, and the
+    kernel drops it however the process exits. The orphan sweep reads it. The
+    call blocks only while a sweep probes the file; if the sweep unlinked it,
+    the caller must open the path again. A filesystem without `flock` cannot be
+    swept either, so that failure is ignored.
+    """
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except OSError:
+        logger.debug("Could not flock %s; orphan reclaim disabled for it", path)
+        return True
+    return _reglock_matches_path(fd, path)
+
+
+def _open_region_file(path: str) -> tuple[int, bool]:
+    """Create or join the region's first file, holding its liveness lock.
+
+    Returns the fd and whether this call created the file. A file that a sweep
+    reclaimed between the open and the lock is dropped and the path opened
+    again, so every rank ends on the inode the path names.
+    """
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except FileNotFoundError:
+                continue
+            created = False
+        try:
+            if _hold_shared_lock(fd, path):
+                return fd, created
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def _reglock_matches_path(fd: int, path: str) -> bool:
+    """Whether the locked fd is still the file the path names.
+
+    A lock on an unlinked or replaced file excludes nobody who opens the path
+    later, so its holder must neither rely on it nor unlink the path.
+    """
+    st = os.fstat(fd)
+    if st.st_nlink == 0:
+        return False
+    try:
+        path_st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return (st.st_dev, st.st_ino) == (path_st.st_dev, path_st.st_ino)
+
+
+def _remove_reglock(path: str) -> bool:
+    """Unlink a registration lock file unless a rank holds its lock.
+
+    A paced rank holds no lock between two calls, so its file can go. The inode
+    re-check in `_open_and_lock_reglock` keeps the ranks exclusive then.
+
+    Returns whether the file was removed.
+    """
+    try:
+        # SHM_PATH is world-writable: do not follow a planted symlink.
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.debug("Could not open reglock %s", path, exc_info=True)
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not _reglock_matches_path(fd, path):
+            return False
+        os.unlink(path)
+        return True
+    except OSError:
+        logger.debug("Left reglock %s in place", path, exc_info=True)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _mmap_orphan_glob() -> str:
+    return os.path.join(SHM_PATH, "vllm_offload_*.mmap")
+
+
+def _reglock_orphan_glob() -> str:
+    return os.path.join(SHM_PATH, "vllm_offload_*" + _REGLOCK_SUFFIX)
+
+
+def _reclaim_orphaned_regions() -> None:
+    """Remove offload regions left behind by an engine that died hard.
+
+    A SIGKILL before the owner's unlink leaves the region in SHM_PATH, where it
+    consumes the tmpfs budget of the next start. Every opener holds a shared
+    `flock` on the region's first file while it lives, so a file whose exclusive
+    lock can be taken is an orphan, this engine's own name included.
+
+    The first file is sized last. At zero length it may belong to a creator that
+    has not locked it yet, so it is skipped until it is _MIN_ORPHAN_AGE_S old.
+
+    Every name matching `vllm_offload_*.mmap` in SHM_PATH is reserved for this
+    module, a caller's `mmap_path` included.
+    """
+    now = time.time()
+    for path in glob.glob(_mmap_orphan_glob()):
+        try:
+            # SHM_PATH is world-writable: do not follow a planted symlink.
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r+b"):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue  # a live engine holds it
+                st = os.fstat(fd)
+                if st.st_size == 0 and now - st.st_mtime < _MIN_ORPHAN_AGE_S:
+                    continue
+                if not _reglock_matches_path(fd, path):
+                    continue
+                # The first file goes last: while it exists and is locked, no new
+                # engine can take the name and create segments under it.
+                for segment in glob.glob(glob.escape(path) + ".[0-9]*"):
+                    os.unlink(segment)
+                os.unlink(path)
+            _remove_reglock(path + _REGLOCK_SUFFIX)
+        except OSError:
+            logger.debug("Skipped reclaiming %s", path, exc_info=True)
+        else:
+            logger.info("Reclaimed orphaned mmap file %s", path)
+
+    _reclaim_orphaned_reglocks()
+
+
+def _reclaim_orphaned_reglocks() -> None:
+    """Remove registration lock files whose region name is gone.
+
+    The unlink owner drops the region name at construction, so a killed engine
+    leaves only its lock file. An engine that is still registering looks the
+    same, hence the age gate.
+    """
+    now = time.time()
+    for path in glob.glob(_reglock_orphan_glob()):
+        if os.path.exists(path.removesuffix(_REGLOCK_SUFFIX)):
+            continue
+        try:
+            age = now - os.path.getmtime(path)
+        except OSError:
+            continue
+        if age >= _MIN_ORPHAN_AGE_S and _remove_reglock(path):
+            logger.info("Reclaimed orphaned reglock file %s", path)
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -245,15 +411,13 @@ class SharedOffloadRegion:
             self._worker_area_end = (rank + 1) * cpu_page_size
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
+        # Before the space check, which a dead engine's region counts against.
+        _reclaim_orphaned_regions()
         try:
-            try:
-                self.fd = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                )
-            except FileExistsError:
-                # Joiner path — another worker won O_EXCL. Reopen and wait
-                # for the file to reach expected size.
-                self.fd = os.open(self.mmap_path, os.O_RDWR)
+            self.fd, created_path = _open_region_file(self.mmap_path)
+            if not created_path:
+                # Joiner path — another worker won O_EXCL. Wait for the file to
+                # reach expected size.
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
                     for path, offset, _ in self._segments:
@@ -267,7 +431,6 @@ class SharedOffloadRegion:
                 # failure here must clean up so concurrent joiners don't
                 # land on a 0-byte stub and spin in _wait_for_file_size
                 # for the full 30 s timeout.
-                created_path = True
                 stat = os.fstat(self.fd)
                 self._mmap_identities[self.mmap_path] = (stat.st_dev, stat.st_ino)
                 if join_only:
@@ -350,7 +513,6 @@ class SharedOffloadRegion:
             if created_path:
                 self._unlink_for_abort()
                 path_unlinked = True
-            self._cleanup_local_resources()
             # Join remaining barriers so peers do not wait until the collective
             # times out. A barrier failure must not replace the setup error.
             if barrier is not None:
@@ -364,6 +526,8 @@ class SharedOffloadRegion:
                         )
             if not path_unlinked:
                 self._unlink_for_abort()
+            # Last, since it drops the lock that keeps a sweep off the name.
+            self._cleanup_local_resources()
             raise
 
         self._created_for_peers = created_path and not mmap_path and not unlink_owner
@@ -652,14 +816,18 @@ class SharedOffloadRegion:
         """Release this process's mapping.
 
         Also unlinks the default path when this process created it for its
-        peers. A SIGKILL before the owner's unlink still leaks that file;
-        #73343 reclaims it.
+        peers. A SIGKILL before the owner's unlink still leaks that file; the
+        next region's constructor reclaims it.
         """
         if self._created_for_peers and self.fd is not None:
             self._unlink_for_abort()
         self._cleanup_local_resources()
+        _remove_reglock(self.mmap_path + _REGLOCK_SUFFIX)
 
     def abort_startup_cleanup(self) -> None:
         """Release local resources and remove a region from failed startup."""
-        self._cleanup_local_resources()
+        # Unlink under the liveness lock: once it drops, a sweep can free the name
+        # for a new engine between the identity check and the unlink.
         self._unlink_for_abort()
+        self._cleanup_local_resources()
+        _remove_reglock(self.mmap_path + _REGLOCK_SUFFIX)

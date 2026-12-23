@@ -5,6 +5,7 @@
 import contextlib
 import ctypes
 import errno
+import fcntl
 import mmap
 import os
 import tempfile
@@ -25,6 +26,7 @@ from tests.v1.kv_offload.cpu.helpers import (
 )
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
+from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -35,14 +37,6 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def _set_spawn_method(monkeypatch):
-    # On WSL, NVML is not compatible with fork so vLLM auto-overrides the
-    # multiprocessing start method to 'spawn' with a warning. Set it explicitly
-    # here so the override is a no-op and the warning is suppressed.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 
 def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
@@ -1050,6 +1044,96 @@ def test_multiprocess_race_construct_and_write(iid):
     _cleanup_file(mmap_path)
 
 
+def test_loser_of_create_race_opens_existing_full_size_file(iid):
+    """A constructor that finds the file already at full size — it lost the
+    O_EXCL race to a concurrent process that has already ftruncated — must
+    open the existing file with its own fd and reach working state, never a
+    recovery path that references an fd the failed create never set.
+
+    The winner holds its shared lock, as a live sibling would: an unlocked
+    full-size region under the booting engine's name is a dead prior
+    incarnation, which the boot sweep reclaims before the create."""
+    num_chunks = 4
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    winner_fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.ftruncate(winner_fd, num_chunks * PAGE_SIZE)
+    fcntl.flock(winner_fd, fcntl.LOCK_SH)
+    try:
+        loser = SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=num_chunks,
+            rank=None,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            unlink_owner=False,
+        )
+        try:
+            assert not loser._created_for_peers
+            assert loser.fd is not None and loser.fd != winner_fd
+            mmap_obj = loser.mmap_obj
+            assert mmap_obj is not None
+            assert not mmap_obj.closed
+            assert os.fstat(loser.fd).st_size == num_chunks * PAGE_SIZE
+            mmap_obj[0:1] = b"\x5a"
+            assert memoryview(mmap_obj)[0:1] == b"\x5a"
+        finally:
+            loser.cleanup()
+    finally:
+        os.close(winner_fd)
+        _cleanup_file(path)
+
+
+def test_loser_waits_for_creator_mid_creation_then_succeeds(iid, monkeypatch):
+    """A constructor arriving between the winner's O_EXCL create and its
+    ftruncate must wait for the file to reach full size, then succeed.
+
+    The creator holds its shared lock for the whole creation, as in
+    production, so the loser's boot sweep cannot mistake the file for a
+    dead prior incarnation once it reaches full size. The creator finishes
+    only once the loser is waiting on the zero-length file."""
+    num_chunks = 2
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    creator_fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    fcntl.flock(creator_fd, fcntl.LOCK_SH)
+    real_wait = region_module._wait_for_file_size
+    waited_on_sizes: list[int] = []
+
+    def finish_creation_while_waiting(fd, expected_size, *args, **kwargs):
+        waited_on_sizes.append(os.fstat(fd).st_size)
+        creator = threading.Thread(
+            target=os.ftruncate, args=(creator_fd, num_chunks * PAGE_SIZE)
+        )
+        creator.start()
+        try:
+            real_wait(fd, expected_size, *args, **kwargs)
+        finally:
+            creator.join()
+
+    monkeypatch.setattr(
+        region_module, "_wait_for_file_size", finish_creation_while_waiting
+    )
+    try:
+        loser = SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=num_chunks,
+            rank=None,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            unlink_owner=False,
+        )
+        try:
+            assert waited_on_sizes == [0]
+            assert not loser._created_for_peers
+            assert os.fstat(loser.fd).st_size == num_chunks * PAGE_SIZE
+            mmap_obj = loser.mmap_obj
+            assert mmap_obj is not None and not mmap_obj.closed
+        finally:
+            loser.cleanup()
+    finally:
+        os.close(creator_fd)
+        _cleanup_file(path)
+
+
 # ---------------------------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------------------------
@@ -1134,6 +1218,67 @@ def test_cleanup_unregisters_every_pinned_chunk(iid):
         call(0x200000),
         call(0x100000),
     ]
+
+
+def test_cleanup_removes_reglock_file(iid, host_register):
+    """cleanup() on the creator must remove the .reglock registration file.
+
+    Registration creates `<mmap_path>.reglock` lazily and closes its fd
+    when done, so without an explicit removal every engine start leaves a
+    zero-byte inode in /dev/shm.
+    """
+    region = _make_region(iid, unlink_owner=False)
+    reglock_path = region.mmap_path + ".reglock"
+    try:
+        endpoint_module.pin_mmap_region(region)
+        assert os.path.exists(reglock_path), "registration must create the reglock"
+
+        region.cleanup()
+
+        assert not os.path.exists(reglock_path), (
+            "creator cleanup must remove the reglock file"
+        )
+        assert not os.path.exists(region.mmap_path)
+    finally:
+        _cleanup_file(region.mmap_path)
+        _cleanup_file(reglock_path)
+
+
+def test_barrier_cleanup_removes_reglock_file(iid, host_register):
+    """cleanup() must remove the reglock on the barrier flow too.
+
+    The barrier drops the region name at construction, so the creator
+    flag that gates the region unlink is already false by the time
+    cleanup() runs. The reglock is then the only name the engine leaves
+    in /dev/shm, and it would leak one inode per boot.
+    """
+    region = _make_region(iid, barrier=lambda: None)
+    reglock_path = region.mmap_path + ".reglock"
+    try:
+        endpoint_module.pin_mmap_region(region)
+        assert os.path.exists(reglock_path), "registration must create the reglock"
+
+        region.cleanup()
+
+        assert not os.path.exists(reglock_path), (
+            "barrier-flow cleanup must remove the reglock file"
+        )
+    finally:
+        region.cleanup()
+        _cleanup_file(region.mmap_path)
+        _cleanup_file(reglock_path)
+
+
+def test_abort_startup_cleanup_removes_reglock_file(iid, host_register):
+    region = _make_region(iid)
+    reglock_path = region.mmap_path + ".reglock"
+    try:
+        endpoint_module.pin_mmap_region(region)
+        assert os.path.exists(reglock_path)
+        region.abort_startup_cleanup()
+        assert not os.path.exists(reglock_path)
+    finally:
+        _cleanup_file(reglock_path)
 
 
 def test_host_registration_reuses_cudart(monkeypatch):
@@ -1274,6 +1419,8 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
     # A real fd and a real file keep os.fstat/os.stat unpatched: patching those
     # process-wide breaks unrelated machinery that runs during the test.
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # The sweep would consume the stubbed fd.
+    monkeypatch.setattr(region, "_reclaim_orphaned_regions", lambda: None)
     mock_open = MagicMock(return_value=fd)
     mock_unlink = MagicMock()
     mock_close = MagicMock()
@@ -1323,6 +1470,8 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
     mock_unlink = MagicMock()
     mock_close = MagicMock()
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # The sweep would consume the stubbed fd.
+    monkeypatch.setattr(region, "_reclaim_orphaned_regions", lambda: None)
     monkeypatch.setattr(region.os, "open", MagicMock(return_value=fd))
     monkeypatch.setattr(region.os, "unlink", mock_unlink)
     monkeypatch.setattr(region.os, "close", mock_close)
@@ -1516,21 +1665,27 @@ def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
     path = tmp_path / f"vllm_offload_{iid}.mmap"
     with path.open("xb") as existing:
         existing.truncate(4 * PAGE_SIZE)
+        # A live worker holds this lock; without it the file is an orphan.
+        fcntl.flock(existing, fcntl.LOCK_SH)
 
-    with _region(iid, unlink_owner=False, join_only=True, populate=False):
-        assert path.exists()
+        with _region(iid, unlink_owner=False, join_only=True, populate=False) as r:
+            assert os.fstat(r.fd).st_ino == os.fstat(existing.fileno()).st_ino
+            assert path.exists()
 
 
 @pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
 def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
-    """The designated owner must unlink even if the creator has already exited."""
+    """The designated owner must unlink a file that another opener sized."""
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
     path = tmp_path / f"vllm_offload_{iid}.mmap"
-    with path.open("xb") as stale:
-        stale.truncate(4 * PAGE_SIZE)
+    with path.open("xb") as ready:
+        ready.truncate(4 * PAGE_SIZE)
+        # A live opener holds this lock; without it the file is an orphan.
+        fcntl.flock(ready, fcntl.LOCK_SH)
 
-    with _region(iid, barrier=barrier, unlink_owner=True):
-        assert not path.exists()
+        with _region(iid, barrier=barrier, unlink_owner=True) as r:
+            assert os.fstat(r.fd).st_ino == os.fstat(ready.fileno()).st_ino
+            assert not path.exists()
 
 
 def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
@@ -1538,25 +1693,17 @@ def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
     must survive the owner's unlink."""
     path = tmp_path / "region.mmap"
     path.write_bytes(bytes(4 * PAGE_SIZE))
-    original = path.stat()
-    real_fstat = os.fstat
+    real_wait = region_module._wait_for_file_size
     replaced = False
 
-    def fstat_then_replace(fd):
+    def wait_then_replace(fd, expected_size):
         nonlocal replaced
-        stat_result = real_fstat(fd)
-        if (
-            not replaced
-            and stat_result.st_dev == original.st_dev
-            and stat_result.st_ino == original.st_ino
-            and stat_result.st_size >= 4 * PAGE_SIZE
-        ):
-            replaced = True
-            path.unlink()
-            path.write_bytes(b"replacement")
-        return stat_result
+        real_wait(fd, expected_size)
+        replaced = True
+        path.unlink()
+        path.write_bytes(b"replacement")
 
-    monkeypatch.setattr(os, "fstat", fstat_then_replace)
+    monkeypatch.setattr(region_module, "_wait_for_file_size", wait_then_replace)
     with _region(iid, mmap_path=str(path), unlink_owner=True, populate=False):
         assert replaced
         assert path.read_bytes() == b"replacement"
@@ -1739,3 +1886,782 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+# ---------------------------------------------------------------------------
+# Orphan reclamation
+# ---------------------------------------------------------------------------
+
+
+def _write_orphan(engine_id: str, size: int = PAGE_SIZE) -> str:
+    """Leave behind a region file the way a hard-killed engine would."""
+    path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        os.ftruncate(fd, size)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _write_orphan_reglock(engine_id: str, age_s: float = 0.0) -> str:
+    """Leave behind a registration lock whose region name is gone.
+
+    The barrier flow drops the region name at construction, so a crashed
+    engine leaves its reglock behind with no region file beside it. The
+    age backdates the lock's mtime past the sweeper's orphan window."""
+    path = f"/dev/shm/vllm_offload_{engine_id}.mmap.reglock"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
+    if age_s:
+        stamp = time.time() - age_s
+        os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_orphaned_region_is_reclaimed(iid):
+    """A region left by a crashed engine is removed when the next one starts.
+
+    cleanup() unlinks the file on a graceful shutdown, but a SIGKILL or an
+    OOM kill skips it. Where /dev/shm outlives the process the orphan keeps
+    consuming the tmpfs budget, so the next start must reclaim it.
+    """
+    orphan = _write_orphan(f"{iid}-orphan")
+    assert os.path.exists(orphan)
+
+    region = _make_region(iid)
+    try:
+        assert not os.path.exists(orphan)
+    finally:
+        region.cleanup()
+        _cleanup_file(orphan)
+
+
+def test_orphaned_segmented_region_is_reclaimed_with_its_segments(iid):
+    """A multi-segment orphan must take its numbered segment files with it.
+
+    Only the first segment carries the engine's liveness mark; the others
+    are only reachable through the base name, so reclaiming the base
+    without its siblings would trade one leak for another."""
+    orphan = _write_orphan(f"{iid}-orphan")
+    segments = []
+    for i in (1, 2):
+        segment = f"{orphan}.{i}"
+        fd = os.open(segment, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.ftruncate(fd, PAGE_SIZE)
+        os.close(fd)
+        segments.append(segment)
+
+    region = _make_region(iid)
+    try:
+        assert not os.path.exists(orphan)
+        for segment in segments:
+            assert not os.path.exists(segment), (
+                f"segment {segment} must be reclaimed with its base file"
+            )
+    finally:
+        region.cleanup()
+        for segment in segments:
+            _cleanup_file(segment)
+        _cleanup_file(orphan)
+
+
+def _write_stalled_creation(engine_id: str, age_s: float) -> tuple[str, list[str]]:
+    """Leave behind a hard-killed creator's mid-creation state: a zero-length
+    base (created first, sized last) with its numbered segments already at
+    full size, the way a SIGKILL between the segment ftruncates and the base
+    ftruncate would. The age backdates the base's mtime."""
+    orphan = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    fd = os.open(orphan, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
+    segments = []
+    for i in (1, 2):
+        segment = f"{orphan}.{i}"
+        fd = os.open(segment, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.ftruncate(fd, PAGE_SIZE)
+        os.close(fd)
+        segments.append(segment)
+    if age_s:
+        stamp = time.time() - age_s
+        os.utime(orphan, (stamp, stamp))
+    return orphan, segments
+
+
+@pytest.mark.parametrize("age_s,reclaimed", [(3600, True), (0, False)])
+def test_stalled_creation_segments_reclaimed_by_base_age(iid, age_s, reclaimed):
+    """A hard-killed creator's full-size segments are reclaimed through the
+    zero-length base once its age proves the creator is gone.
+
+    The creator sizes the base file last, so a size-0 base with full-size
+    segments beside it is a creation that never finished. Inside the orphan
+    window the creator may still be running and its liveness mark must be
+    probed, not assumed away; past the window nothing live can own the
+    files, and skipping the base forever would strand whole-gigabyte
+    segments no glob matches.
+    """
+    orphan, segments = _write_stalled_creation(f"{iid}-stalled", age_s)
+    assert os.path.exists(orphan) and all(os.path.exists(s) for s in segments)
+
+    region = _make_region(iid)
+    try:
+        if reclaimed:
+            assert not os.path.exists(orphan), (
+                "an aged zero-length base must be reclaimed"
+            )
+            for segment in segments:
+                assert not os.path.exists(segment), (
+                    f"segment {segment} must be reclaimed with its stalled base"
+                )
+        else:
+            assert os.path.exists(orphan), (
+                "a fresh zero-length base may belong to a starting creator"
+            )
+    finally:
+        region.cleanup()
+        for segment in segments:
+            _cleanup_file(segment)
+        _cleanup_file(orphan)
+
+
+@pytest.mark.parametrize("age_s,reclaimed", [(3600, True), (0, False)])
+def test_own_stalled_creation_is_reclaimed_by_own_engine(iid, age_s, reclaimed):
+    """A prior incarnation of this engine id that died mid-creation leaves
+    its files under the same name the reboot is about to open.
+
+    Skipping the own name in the sweep strands them forever where this is
+    the only engine with that id, and the reboot wedges on the joiner's
+    size wait against a zero-length base. The sweep must treat its own
+    name like any other: the exclusive-lock probe is what protects a live
+    region, and the age gate what protects a starting creator."""
+    own, segments = _write_stalled_creation(f"{iid}", age_s)
+    assert os.path.exists(own)
+
+    region_module._reclaim_orphaned_regions()
+    try:
+        if reclaimed:
+            assert not os.path.exists(own), (
+                "an aged stalled creation under the booting engine's own "
+                "name must be reclaimed"
+            )
+            for segment in segments:
+                assert not os.path.exists(segment)
+        else:
+            assert os.path.exists(own), (
+                "a fresh stalled creation may belong to a starting creator"
+            )
+    finally:
+        for segment in segments:
+            _cleanup_file(segment)
+        _cleanup_file(own)
+
+
+def test_own_live_region_is_not_reclaimed_by_own_sweep(iid):
+    """A live region under the booting engine's own name survives the
+    sweep: another rank of the same engine holds its shared lock, which
+    must block the sweep's exclusive probe exactly as a foreign engine's
+    would."""
+    live = _make_region(iid, unlink_owner=False)
+    try:
+        assert os.path.exists(live.mmap_path), (
+            "a live same-name region must survive the sweep's lock probe"
+        )
+        region_module._reclaim_orphaned_regions()
+        assert os.path.exists(live.mmap_path)
+    finally:
+        live.cleanup()
+        _cleanup_file(live.mmap_path)
+
+
+def test_replaced_region_path_survives_stale_sweep_handle(iid, monkeypatch):
+    """Between the sweep's open and its lock, another remover can unlink
+    the orphan while a new engine creates a fresh region under the same
+    name. The sweep's fd then names the dead inode; unlinking the path
+    would delete the new region's file, whose lock the fd does not hold.
+
+    The open is patched to hand the sweep a handle to the unlinked inode,
+    the precise interleaving the race window produces."""
+    base = f"/dev/shm/vllm_offload_{iid}-race.mmap"
+    stale_fd = os.open(base, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        os.ftruncate(stale_fd, PAGE_SIZE)  # Past the zero-length age gate.
+        os.unlink(base)
+        live_fd = os.open(base, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.ftruncate(live_fd, PAGE_SIZE)
+        try:
+            real_open = os.open
+
+            def stale_open(path, flags, *args, **kwargs):
+                if path == base:
+                    return os.dup(stale_fd)
+                return real_open(path, flags, *args, **kwargs)
+
+            monkeypatch.setattr(region_module.os, "open", stale_open)
+            region_module._reclaim_orphaned_regions()
+        finally:
+            os.close(live_fd)
+        assert os.path.exists(base), (
+            "a region created at a name the sweep's fd no longer names "
+            "must survive the sweep"
+        )
+        assert os.path.getsize(base) == PAGE_SIZE
+    finally:
+        os.close(stale_fd)
+        _cleanup_file(base)
+
+
+def test_live_region_is_not_reclaimed(iid):
+    """A region another live engine is using must survive a new engine's start.
+
+    Reclaiming by filename alone would delete it, breaking a second vLLM
+    instance that shares this host's /dev/shm.
+    """
+    live = _make_region(f"{iid}-live", unlink_owner=False)
+    live_path = live.mmap_path
+    try:
+        other = _make_region(f"{iid}-other")
+        try:
+            assert os.path.exists(live_path)
+        finally:
+            other.cleanup()
+    finally:
+        live.cleanup()
+        _cleanup_file(live_path)
+
+
+def test_empty_region_file_is_not_reclaimed(iid):
+    """A zero-length file is a region mid-creation, not an orphan.
+
+    The creator holds O_EXCL before it sizes the file, so an empty file may
+    belong to an engine that is starting right now.
+    """
+    path = f"/dev/shm/vllm_offload_{iid}-starting.mmap"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
+    try:
+        region = _make_region(iid)
+        try:
+            assert os.path.exists(path)
+        finally:
+            region.cleanup()
+    finally:
+        _cleanup_file(path)
+
+
+def test_symlink_in_shm_is_not_followed(iid, tmp_path):
+    """A planted symlink must not be opened or removed.
+
+    /dev/shm is world-writable, so a local user can create a name matching
+    the region glob that points somewhere else. Reclamation must refuse to
+    follow it rather than opening an arbitrary file for writing.
+    """
+    target = tmp_path / "victim"
+    target.write_bytes(b"untouched")
+    link = f"/dev/shm/vllm_offload_{iid}-evil.mmap"
+    os.symlink(target, link)
+    try:
+        region = _make_region(iid)
+        try:
+            assert target.exists(), "the symlink target must not be removed"
+            assert target.read_bytes() == b"untouched"
+            # Without O_NOFOLLOW the open() follows the link, the flock
+            # succeeds and the unlink below it removes the planted name --
+            # so a surviving symlink is what shows we never opened it.
+            assert os.path.islink(link), "the planted symlink must be left alone"
+        finally:
+            region.cleanup()
+    finally:
+        _cleanup_file(link)
+
+
+def test_orphan_sweep_follows_shm_path(iid, tmp_path, monkeypatch):
+    """The orphan sweep reads SHM_PATH at call time, not a fixed directory."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    orphan = tmp_path / f"vllm_offload_{iid}-dead.mmap"
+    orphan.write_bytes(b"\0" * PAGE_SIZE)
+    bystander = f"/dev/shm/vllm_offload_{iid}-bystander.mmap"
+    with open(bystander, "wb") as f:
+        f.write(b"\0" * PAGE_SIZE)
+    region = None
+    try:
+        region = _make_region(iid)
+        assert region.mmap_path.startswith(str(tmp_path))
+        assert not orphan.exists(), "an orphan under SHM_PATH must be reclaimed"
+        assert os.path.exists(bystander), "the sweep must not look outside SHM_PATH"
+    finally:
+        if region is not None:
+            region.cleanup()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(bystander)
+
+
+def test_orphaned_reglock_is_reclaimed_with_region(iid):
+    """An orphaned .reglock sibling is reclaimed alongside its region.
+
+    Registration opens the reglock file lazily and the orphan dies with its
+    flock released, so the sibling reglock is harmless on its own. Hygiene
+    reclaims it together with the region so the next start's glob scan is
+    not cluttered by stale siblings.
+    """
+    orphan_id = f"{iid}-orphan"
+    orphan = _write_orphan(orphan_id)
+    orphan_reglock = orphan + ".reglock"
+    with open(orphan_reglock, "wb") as f:
+        f.write(b"\0")
+
+    assert os.path.exists(orphan)
+    assert os.path.exists(orphan_reglock)
+
+    region = _make_region(iid)
+    try:
+        assert not os.path.exists(orphan)
+        assert not os.path.exists(orphan_reglock)
+    finally:
+        region.cleanup()
+        _cleanup_file(orphan_reglock)
+
+
+def test_orphaned_reglock_without_region_is_reclaimed(iid):
+    """A reglock with no region file beside it is reclaimed by the next start.
+
+    The region name is gone, so the region sweep never matches the lock
+    file and nothing else removes it: one inode leaked per engine boot.
+    """
+    orphan = _write_orphan_reglock(f"{iid}-orphan", age_s=3600)
+    try:
+        region = _make_region(iid)
+        try:
+            assert not os.path.exists(orphan), (
+                "an orphaned reglock must be reclaimed by the next start"
+            )
+        finally:
+            region.cleanup()
+    finally:
+        _cleanup_file(orphan)
+
+
+def test_reglock_held_by_a_live_registration_is_not_reclaimed(iid):
+    """A reglock a rank still holds is in use, not residue.
+
+    The lock is held for the whole registration critical section, so a
+    sweeper that took it would delete the file the other ranks are
+    serializing on.
+    """
+    orphan = _write_orphan_reglock(f"{iid}-held", age_s=3600)
+    fd = os.open(orphan, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        region = _make_region(iid)
+        try:
+            assert os.path.exists(orphan), (
+                "a reglock held by a live registration must survive the sweep"
+            )
+        finally:
+            region.cleanup()
+    finally:
+        os.close(fd)
+        _cleanup_file(orphan)
+
+
+def test_reglock_inside_the_orphan_window_is_not_reclaimed(iid):
+    """A reglock younger than the orphan window may belong to a booting engine.
+
+    Its region name is already gone while its ranks are still registering,
+    so only its age says whether it is residue.
+    """
+    orphan = _write_orphan_reglock(f"{iid}-fresh")
+    try:
+        region = _make_region(iid)
+        try:
+            assert os.path.exists(orphan), (
+                "a reglock inside the orphan window must survive the sweep"
+            )
+        finally:
+            region.cleanup()
+    finally:
+        _cleanup_file(orphan)
+
+
+def test_sweep_leaves_a_reglock_a_rank_recreated(iid, monkeypatch):
+    """A remover must not unlink a path it does not own.
+
+    Two removers can open the same reglock: the first one locks it and
+    unlinks it, and a rank that is registering then creates the path
+    again and locks the new inode. The second remover's fd still names
+    the old inode and its lock is free again, so it takes the lock and
+    would unlink the path -- which now names the file the rank is
+    registering on, leaving that rank's lock on an inode nothing else
+    can see. The removal must leave the path alone.
+    """
+    orphan = _write_orphan_reglock(f"{iid}-orphan", age_s=3600)
+    orphan_ino = os.stat(orphan).st_ino
+
+    real_flock = fcntl.flock
+    state = {"raced": False}
+    registrar_fd = []
+
+    def racing_flock(fd, operation):
+        # The sweep's remover has opened the reglock and is about to take
+        # its lock. Before it does, another remover completes its own
+        # removal of the same path, and a rank registers on a new file
+        # created under the same name.
+        if (
+            not state["raced"]
+            and operation == fcntl.LOCK_EX | fcntl.LOCK_NB
+            and os.fstat(fd).st_ino == orphan_ino
+        ):
+            state["raced"] = True
+            other = os.open(orphan, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                real_flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.unlink(orphan)
+            finally:
+                os.close(other)
+            fd_y = os.open(orphan, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            real_flock(fd_y, fcntl.LOCK_EX)
+            registrar_fd.append(fd_y)
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", racing_flock)
+    try:
+        region = _make_region(iid)
+        try:
+            assert state["raced"], "the sweep never took the orphan's lock"
+            assert os.path.exists(orphan), (
+                "the remover unlinked a path that a rank had recreated"
+            )
+            st = os.stat(orphan)
+            assert st.st_ino == os.fstat(registrar_fd[0]).st_ino, (
+                "the path must still name the file the rank registered on"
+            )
+            assert st.st_nlink == 1
+            # The rank's lock on the surviving file still excludes
+            # everyone else: no other rank can enter the critical section.
+            probe = os.open(orphan, os.O_RDWR)
+            try:
+                with pytest.raises(OSError):
+                    real_flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+        finally:
+            region.cleanup()
+    finally:
+        for fd in registrar_fd:
+            os.close(fd)
+        _cleanup_file(orphan)
+
+
+def _hold_scheduler_region_child(engine_id: str, ready) -> None:
+    """Map the segmented region a tiering worker leaves for its scheduler to
+    join, then hold it until killed."""
+    import signal
+
+    from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
+
+    # Small segments keep the region multi-file without gigabytes of tmpfs.
+    region_module._MIN_SEGMENT_BYTES = PAGE_SIZE
+    region = region_module.SharedOffloadRegion(
+        engine_id=engine_id,
+        num_chunks=4,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=region_module.REGION_SEGMENTS,
+        unlink_owner=False,
+        populate=False,
+    )
+    assert region.fd is not None
+    ready.set()
+    # Touch no shared primitive after this point: the parent kills this
+    # process, and a kill inside a shared wait would wedge the parent.
+    while True:
+        signal.pause()
+
+
+def test_tiering_scheduler_region_orphan_is_reclaimed(iid):
+    """The region a tiering scheduler joins keeps its name from the workers'
+    mapping until that join. While the worker lives the sweep leaves the region
+    and its segments alone. Once the process is killed without cleanup,
+    the next start reclaims the base file with every numbered segment."""
+    engine_id = f"{iid}-scheduler"
+    base = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    segments = [f"{base}.{i}" for i in (1, 2, 3)]
+    ctx = get_mp_context()
+    ready = ctx.Event()
+    child = ctx.Process(target=_hold_scheduler_region_child, args=(engine_id, ready))
+    child.start()
+    try:
+        assert ready.wait(timeout=60), "the scheduler region was never created"
+        assert all(os.path.exists(p) for p in [base, *segments])
+
+        region_module._reclaim_orphaned_regions()
+        assert all(os.path.exists(p) for p in [base, *segments]), (
+            "the sweep reclaimed a region its live owner still holds"
+        )
+
+        child.kill()
+        child.join(timeout=30)
+        assert child.exitcode is not None
+
+        region = _make_region(iid)
+        try:
+            for path in [base, *segments]:
+                assert not os.path.exists(path), f"{path} survived its owner"
+        finally:
+            region.cleanup()
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(timeout=10)
+        for path in [base, *segments]:
+            _cleanup_file(path)
+
+
+def _fcntl_with_flock(flock):
+    return SimpleNamespace(
+        LOCK_SH=fcntl.LOCK_SH,
+        LOCK_EX=fcntl.LOCK_EX,
+        LOCK_NB=fcntl.LOCK_NB,
+        LOCK_UN=fcntl.LOCK_UN,
+        flock=flock,
+    )
+
+
+def test_joiner_racing_a_sweep_lands_on_the_live_region_inode(iid, monkeypatch):
+    """A rank that joins a dead same-name region while a sweep holds its
+    exclusive probe must not map the inode the sweep is about to unlink.
+
+    The sweep pauses between its exclusive lock and its re-check until the
+    joiner either waits for its liveness lock or finishes joining. A joiner
+    that keeps the old inode maps a file no later rank can open, and the
+    region splits silently."""
+    engine_id = f"{iid}-split"
+    path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # Full size for the two-worker region below, so a joiner does not wait.
+    os.ftruncate(fd, 4 * 2 * PAGE_SIZE)
+    os.close(fd)
+
+    sweep_locked, joiner_locking = threading.Event(), threading.Event()
+    real_matches = region_module._reglock_matches_path
+
+    def pause_sweep(fd, p):
+        if p == path and not sweep_locked.is_set():
+            sweep_locked.set()
+            assert joiner_locking.wait(timeout=30)
+        return real_matches(fd, p)
+
+    def flock(fd, op):
+        if op == fcntl.LOCK_SH and threading.current_thread().name == "joiner":
+            joiner_locking.set()
+        fcntl.flock(fd, op)
+
+    monkeypatch.setattr(region_module, "_reglock_matches_path", pause_sweep)
+    monkeypatch.setattr(region_module, "fcntl", _fcntl_with_flock(flock))
+
+    regions: list[SharedOffloadRegion] = []
+    errors: list[BaseException] = []
+
+    def join() -> None:
+        try:
+            regions.append(
+                _make_region(
+                    engine_id,
+                    num_workers=2,
+                    rank=0,
+                    unlink_owner=False,
+                    populate=False,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            joiner_locking.set()
+
+    sweeper = threading.Thread(target=region_module._reclaim_orphaned_regions)
+    joiner = threading.Thread(target=join, name="joiner")
+    try:
+        sweeper.start()
+        assert sweep_locked.wait(timeout=30), "the sweep never probed the orphan"
+        joiner.start()
+        joiner.join(timeout=30)
+        sweeper.join(timeout=30)
+        assert not errors, errors
+        later = _make_region(engine_id, num_workers=2, rank=1, populate=False)
+        regions.append(later)
+        joined_st, later_st = os.fstat(regions[0].fd), os.fstat(later.fd)
+        assert joined_st.st_nlink == 1, "the joiner maps an unlinked inode"
+        assert joined_st.st_ino == later_st.st_ino, (
+            "two ranks of one engine map different region inodes"
+        )
+    finally:
+        joiner_locking.set()
+        sweeper.join(timeout=30)
+        joiner.join(timeout=30)
+        for region in regions:
+            region.cleanup()
+        _cleanup_file(path)
+        _cleanup_file(path + ".reglock")
+
+
+def test_sweep_leaves_a_fresh_creation_that_replaced_a_sized_orphan(iid, monkeypatch):
+    """A sweep that sized an orphan before opening it must judge the file it
+    opened. If the orphan is removed and a creator makes a fresh zero-length
+    file at the name before the creator's liveness lock, the sweep's
+    exclusive probe succeeds on the new file, which it must leave alone."""
+    path = f"/dev/shm/vllm_offload_{iid}-replaced.mmap"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.ftruncate(fd, PAGE_SIZE)
+    os.close(fd)
+
+    creator_fd: list[int] = []
+    real_open = os.open
+
+    def replace_then_open(p, flags, *args, **kwargs):
+        if p == path and not creator_fd:
+            os.unlink(path)
+            creator_fd.append(
+                real_open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            )
+        return real_open(p, flags, *args, **kwargs)
+
+    monkeypatch.setattr(region_module.os, "open", replace_then_open)
+    try:
+        region_module._reclaim_orphaned_regions()
+        monkeypatch.undo()
+        assert creator_fd, "the sweep never opened the orphan"
+        assert os.path.exists(path), "the sweep unlinked a creator's fresh file"
+        assert os.stat(path).st_ino == os.fstat(creator_fd[0]).st_ino
+    finally:
+        for fd in creator_fd:
+            os.close(fd)
+        _cleanup_file(path)
+
+
+def test_creator_whose_file_was_reclaimed_before_its_lock_recreates_it(
+    iid, monkeypatch
+):
+    """A creator whose fresh file is unlinked before its liveness lock, as
+    a sweep that probed it in that window would, must not build the region
+    on the unlinked inode: every later rank would open a different file."""
+    engine_id = f"{iid}-recreate"
+    path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    reclaimed: list[int] = []
+
+    def flock(fd, op):
+        if op & fcntl.LOCK_SH and not reclaimed:
+            reclaimed.append(os.fstat(fd).st_ino)
+            os.unlink(path)
+        fcntl.flock(fd, op)
+
+    monkeypatch.setattr(region_module, "fcntl", _fcntl_with_flock(flock))
+    regions: list[SharedOffloadRegion] = []
+    try:
+        regions.append(
+            _make_region(engine_id, num_workers=2, rank=0, unlink_owner=False)
+        )
+        monkeypatch.undo()
+        assert reclaimed, "the creator never took its liveness lock"
+        regions.append(_make_region(engine_id, num_workers=2, rank=1))
+        creator_st, joiner_st = (os.fstat(r.fd) for r in regions)
+        assert creator_st.st_nlink == 1, "the creator maps an unlinked inode"
+        assert creator_st.st_ino == joiner_st.st_ino
+    finally:
+        for region in regions:
+            region.cleanup()
+        _cleanup_file(path)
+        _cleanup_file(path + ".reglock")
+
+
+def _exclusive_probe_succeeds(path: str) -> bool:
+    with open(path, "r+b") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("join_only", [False, True])
+def test_joined_region_outlives_its_creator_in_the_sweep(iid, monkeypatch, join_only):
+    """A joiner alone keeps the region live, segments included."""
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    creator = _make_region(iid, num_segments=2, unlink_owner=False)
+    paths = [path for path, _, _ in creator._segments]
+    assert len(paths) == 2
+    joiner = _make_region(
+        iid, num_segments=2, unlink_owner=False, join_only=join_only, populate=False
+    )
+    try:
+        creator._cleanup_local_resources()  # The creator exits without an unlink.
+        region_module._reclaim_orphaned_regions()
+        assert all(os.path.exists(path) for path in paths)
+        joiner.cleanup()
+        region_module._reclaim_orphaned_regions()
+        assert not any(os.path.exists(path) for path in paths)
+    finally:
+        joiner.cleanup()
+        for path in paths:
+            _cleanup_file(path)
+
+
+@pytest.mark.parametrize("phase", ["constructor", "abort_startup_cleanup"])
+def test_abort_unlinks_under_the_liveness_lock(iid, monkeypatch, phase):
+    """An abort that dropped its lock first would let a sweep free the name for
+    a new engine between the abort's identity check and its unlink."""
+    creator = _make_region(iid, unlink_owner=False)
+    path = creator.mmap_path
+    probes: list[bool] = []
+    real_unlink = SharedOffloadRegion._unlink
+
+    def probe_then_unlink(region):
+        probes.append(_exclusive_probe_succeeds(path))
+        real_unlink(region)
+
+    monkeypatch.setattr(SharedOffloadRegion, "_unlink", probe_then_unlink)
+    try:
+        if phase == "constructor":
+            monkeypatch.setattr(
+                region_module.mmap, "mmap", MagicMock(side_effect=OSError("mmap"))
+            )
+            with pytest.raises(OSError, match="mmap"):
+                # The creator exits while the failed joiner releases its peers.
+                _make_region(
+                    iid, unlink_owner=False, barrier=creator._cleanup_local_resources
+                )
+        else:
+            joiner = _make_region(iid, unlink_owner=False)
+            creator._cleanup_local_resources()
+            joiner.abort_startup_cleanup()
+        assert probes == [False]
+        assert not os.path.exists(path)
+    finally:
+        creator._cleanup_local_resources()
+        _cleanup_file(path)
+
+
+def test_sweep_unlinks_the_first_file_last(iid, monkeypatch):
+    """While the first file exists no new engine can create segments under the
+    name, so the sweep takes only the orphan's. A sweep that died partway
+    leaves a gap in the numbering, which must not strand the rest."""
+    orphan = _write_orphan(f"{iid}-orphan")
+    segments = [f"{orphan}.{i}" for i in (2, 10)]
+    for segment in segments:
+        with open(segment, "xb") as f:
+            f.truncate(PAGE_SIZE)
+    unlinked: list[str] = []
+    real_unlink = os.unlink
+
+    def record_unlink(path, *args, **kwargs):
+        unlinked.append(path)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(region_module.os, "unlink", record_unlink)
+    try:
+        region_module._reclaim_orphaned_regions()
+        ours = [path for path in unlinked if path.startswith(orphan)]
+        assert sorted(ours[:-1]) == sorted(segments)
+        assert ours[-1] == orphan
+    finally:
+        monkeypatch.undo()
+        for path in [orphan, *segments]:
+            _cleanup_file(path)
