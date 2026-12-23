@@ -191,6 +191,7 @@ class CPUOffloadingManager(OffloadingManager):
             self._kv_bytes = kv_bytes
             self._integrity = {}
             self._checksum_pool = new_slot_checksum_pool()
+            logger.info("CPU offload slot checksums are on")
 
     def _slot_checksum(self, key: OffloadKey) -> bytes:
         chunk = self._policy.get(key)
@@ -442,9 +443,10 @@ class CPUOffloadingManager(OffloadingManager):
         """Whether a ready chunk still holds the bytes its store recorded.
 
         Each request hashes a key once and trusts the verdict afterwards. A
-        referenced chunk is served unverified, since an in-flight load already
-        reads it. A finished request keeps no state, so a late lookup verifies
-        without recording the verdict.
+        referenced chunk is served unverified, since its holder relies on it:
+        an in-flight load, a cascade or peer read, or a commit pin. A finished
+        request keeps no state, so a late lookup verifies without recording the
+        verdict.
         """
         if self._integrity is None or chunk.ref_cnt != 0:
             return True

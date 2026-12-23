@@ -971,7 +971,9 @@ class TieringOffloadingManager(OffloadingManager):
         claim = self._claim(
             keys, positions, req_context, tier_idx, kind=JobKind.STORE, promote=False
         )
-        assert not claim.pending_keys and not claim.missing_keys
+        # The claim holds nothing for a key that failed its checksum since it
+        # was found readable: missing, or pending if a promotion of it is in
+        # flight.
         if claim.job is not None:
             self.secondary_tiers[tier_idx].submit_store(claim.job)
 
