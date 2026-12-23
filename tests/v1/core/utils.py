@@ -665,6 +665,30 @@ def qsa_hisparse_stage(
     )
 
 
+def qfn_hisparse_stage(
+    host_layers: list[int], mamba_layers: list[int], mtp_layer: int | None
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """One pipeline stage of a production-like QFN shape, on its two TP ranks:
+    16-token blocks, one of the model's two KV heads per rank, head size 32, bf16,
+    a 64-wide top-k buffer, 16-dimension indexers holding four tokens per state,
+    and a 128-wide linear-attention state. Every value here sets a page size. The
+    state makes the Mamba group's page 18432 B, the hot group page limit, which
+    nine of the 2048 B hot pages fit: the shape's 13 host layers need two hot
+    groups."""
+    return qsa_hisparse_layer_configs(
+        host_layers,
+        host_layers,
+        mamba_layers,
+        mtp_layer,
+        block_size=16,
+        num_kv_heads=1,
+        total_num_kv_heads=2,
+        head_size=32,
+        topk_buffer_width=64,
+        mamba_state_size=128,
+    )
+
+
 def with_hisparse_derived_layers(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:
