@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
+import threading
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 
@@ -3963,6 +3965,67 @@ def test_verify_stored_slot_cross_check():
 
     no_view_manager = make_cpu_manager(num_chunks=2)
     assert no_view_manager.verify_stored_slot(key, stored) is None
+
+
+def test_verify_stored_slot_does_not_wait_for_the_checksum_pool():
+    """A tier's I/O thread hashes its cross-check itself, so it neither waits
+    for the scheduler's hashing nor delays it."""
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=1)
+    store_and_complete(manager, to_keys([1]), _EMPTY_REQ_CTX, write_slot)
+    assert manager._kv_bytes is not None
+    stored = bytes(manager._kv_bytes)
+    pool = manager._checksum_pool
+    assert pool is not None
+    resume = threading.Event()
+    try:
+        for _ in range(pool._max_workers):
+            pool.submit(resume.wait)
+        with ThreadPoolExecutor(1) as caller:
+            verdict = caller.submit(manager.verify_stored_slot, to_key(1), stored)
+            try:
+                assert verdict.result(10) is True
+            finally:
+                resume.set()
+    finally:
+        resume.set()
+        manager.shutdown()
+
+
+def test_hash_error_leaves_the_whole_store_pending(monkeypatch):
+    """An error while the second of two chunks is hashed completes neither: no
+    record, no counter change and no hit. The store can complete later."""
+    manager, write_slot, _ = make_armed_integrity_manager(num_chunks=2)
+    keys, positions = to_keys([1, 2]), [16, 32]
+    out = manager.prepare_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert out is not None
+    real = manager_module.slot_checksum
+
+    def failing(key, *args):
+        if key == keys[1]:
+            raise MemoryError("hash failed")
+        return real(key, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager_module, "slot_checksum", failing)
+        with pytest.raises(MemoryError, match="hash failed"):
+            manager.complete_store(
+                keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+
+    assert manager._integrity == {}
+    assert manager._num_write_pending_chunks == 2
+    assert manager.get_num_available_chunks() == 0
+    for key in keys:
+        assert manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
+
+    manager.complete_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert manager._num_write_pending_chunks == 0
+    for key in keys:
+        assert manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT
 
 
 def test_lookup_hashes_each_key_once_per_request(monkeypatch):

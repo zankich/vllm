@@ -100,19 +100,20 @@ def new_slot_checksum_pool() -> ThreadPoolExecutor:
 
 
 def slot_checksum(
-    key: bytes, payload: bytes | memoryview, pool: ThreadPoolExecutor
+    key: bytes, payload: bytes | memoryview, pool: ThreadPoolExecutor | None = None
 ) -> bytes:
     """Bind an in-memory slot's payload to its key.
 
     Never persisted, unlike `block_checksum`: the digest of the key and the
-    per-slice digests, hashed on *pool* so a large slot uses several cores.
+    per-slice digests, hashed on *pool* so a large slot uses several cores, or
+    on the calling thread without one.
     """
     view = memoryview(payload)
     slices = [view[i : i + _SLICE_BYTES] for i in range(0, len(view), _SLICE_BYTES)]
     h = hashlib.sha256()
     h.update(len(key).to_bytes(8, "big"))
     h.update(key)
-    for digest in pool.map(_sha256, slices):
+    for digest in (pool.map if pool else map)(_sha256, slices):
         h.update(digest)
     return h.digest()[:16]
 
