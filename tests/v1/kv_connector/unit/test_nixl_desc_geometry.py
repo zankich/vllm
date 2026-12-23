@@ -602,9 +602,13 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
 
     with (
         patch.object(bw, "TransferTopology", return_value=MagicMock()),
-        patch.object(bw, "compute_nixl_compatibility_hash", return_value="hash"),
+        patch.object(
+            bw, "compute_nixl_compatibility_hash", return_value="hash"
+        ) as compat_hash,
     ):
         worker.register_kv_caches(caches)
+    # The hash names the stored KV dtype, which only the specs tell.
+    assert compat_hash.call_args.kwargs["kv_cache_config"] is kv_cache_config
 
     return SimpleNamespace(
         worker=worker,

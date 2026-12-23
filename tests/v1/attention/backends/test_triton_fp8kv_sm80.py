@@ -23,7 +23,11 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     _is_supported_kv_cache_dtype,
 )
-from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVQuantMode,
+    get_kv_quant_mode,
+)
 
 _IS_SUB_SM89_CUDA = (
     current_platform.is_cuda() and not current_platform.has_device_capability(89)
@@ -276,6 +280,49 @@ def test_triton_backend_keeps_default_dtype_on_sm89_plus():
             kv_fp8_dtype_for_platform(torch.float8_e4m3fn, platform=_FakePlatform(cap))
             is torch.float8_e4m3fn
         )
+
+
+@pytest.mark.parametrize(
+    ("cap", "kv_cache_dtype", "stored"),
+    [
+        (86, "fp8", "fp8_e5m2"),
+        (86, "fp8_e4m3", "fp8_e5m2"),
+        (86, "fp8_e5m2", "fp8_e5m2"),
+        (86, "bfloat16", None),
+        (86, "int8_per_token_head", None),
+        (89, "fp8", None),
+        (89, "fp8_e5m2", None),
+    ],
+)
+def test_triton_spec_names_e5m2_storage(cap, kv_cache_dtype, stored):
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+    )
+    with patch(
+        "vllm.v1.attention.backends.triton_attn.current_platform", _FakePlatform(cap)
+    ):
+        customized = TritonAttentionBackend.customize_spec(spec)
+    assert getattr(customized, "cache_dtype_str", None) == stored
+    if stored is None:
+        assert type(customized) is AttentionSpec
+    else:
+        assert customized.page_size_bytes == spec.page_size_bytes
+
+
+@pytest.mark.parametrize(
+    ("cap", "kv_cache_dtype", "logged"),
+    [(86, "fp8_e4m3", True), (86, "fp8", False), (89, "fp8_e4m3", False)],
+)
+def test_explicit_e4m3_stored_as_e5m2_is_logged(cap, kv_cache_dtype, logged):
+    with patch("vllm.v1.attention.backends.triton_attn.logger") as logger:
+        _construct_impl(kv_cache_dtype, cap=cap)
+    assert logger.warning_once.called == logged
 
 
 def test_int4_per_token_head_init_survives_fp8_gate_hoist(monkeypatch):

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """High-Performance Triton-only Attention layer."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import ClassVar
 
 import torch
@@ -46,6 +46,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    E5M2AttentionSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -331,8 +332,17 @@ class TritonAttentionBackend(AttentionBackend):
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """Per-token-head modes pack inline fp32 scales after each head's
-        data, so the content is (data + one scale) per K/V side."""
+        data, so the content is (data + one scale) per K/V side. Per-tensor
+        fp8 stored as e5m2 says so in its spec."""
         mode = spec.kv_quant_mode
+        if (
+            mode == KVQuantMode.FP8_PER_TENSOR
+            and kv_fp8_dtype_for_platform(current_platform.fp8_dtype())
+            == torch.float8_e5m2
+        ):
+            return E5M2AttentionSpec(
+                **{f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
+            )
         if spec.state_content_bytes is not None or not mode.is_per_token_head:
             return spec
         hs_k, hs_v = spec.head_size, spec.head_size_v
@@ -594,6 +604,14 @@ class TritonAttentionImpl(AttentionImpl):
             and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
         ):
             self.fp8_dtype = kv_fp8_dtype_for_platform(self.fp8_dtype)
+            if (
+                self.kv_cache_dtype == "fp8_e4m3"
+                and self.fp8_dtype == torch.float8_e5m2
+            ):
+                logger.warning_once(
+                    "The fp8_e4m3 KV cache is stored as fp8_e5m2: Triton has no "
+                    "e4m3 support below compute capability 8.9."
+                )
 
         self.sinks = sinks
         if sinks is not None:
