@@ -284,6 +284,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         """
         return self._prepare_store(keys, positions, req_context)
 
+    @property
+    def verifies_slots(self) -> bool:
+        """Whether a lookup evicts a chunk whose bytes changed."""
+        return self._integrity is not None
+
     def complete_write(
         self,
         keys: Collection[OffloadKey],
@@ -297,7 +302,12 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             if self.events is not None and success
             else None
         )
-        self._complete_store(keys, event_positions, req_context, success)
+        try:
+            self._complete_store(keys, event_positions, req_context, success)
+        except Exception:
+            # A hash error leaves the chunks pending, and no caller retries.
+            self._complete_store(keys, None, req_context, success=False)
+            raise
 
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -809,14 +819,7 @@ class TieringOffloadingManager(OffloadingManager):
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
         self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
 
-        if successful_keys:
-            self.primary_tier.complete_write(
-                successful_keys,
-                transfer_job.positions,
-                transfer_job.req_context,
-                True,
-            )
-            self._pin_for_plans(successful_keys)
+        # The failed keys go first: a hash error of the others raises.
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -835,6 +838,14 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 False,
             )
+        if successful_keys:
+            self.primary_tier.complete_write(
+                successful_keys,
+                transfer_job.positions,
+                transfer_job.req_context,
+                True,
+            )
+            self._pin_for_plans(successful_keys)
 
     def _process_finished_jobs(
         self,
@@ -1767,6 +1778,9 @@ class TieringOffloadingManager(OffloadingManager):
             claim = self._claim(
                 ready_keys, positions, req_context, tier_idx, promote=False
             )
+            assert self.primary_tier.verifies_slots or not (
+                claim.pending_keys or claim.missing_keys
+            )
             if claim.job is not None:
                 tier.submit_store(claim.job)
 
@@ -1850,6 +1864,9 @@ class TieringOffloadingManager(OffloadingManager):
                 # is in flight.
                 claim = self._claim(
                     stored, position_of, req_context, tier_idx, promote=False
+                )
+                assert self.primary_tier.verifies_slots or not (
+                    claim.pending_keys or claim.missing_keys
                 )
                 if claim.job is not None:
                     tier.submit_store(claim.job)

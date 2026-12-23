@@ -854,6 +854,35 @@ class TestTieringOffloadingManager:
             self.manager._process_finished_jobs()
         completed.assert_called_once_with(set(to_keys([1, 2])), {}, _CTX, False)
 
+    def test_hash_error_fails_the_whole_promotion(self, manager_setup, monkeypatch):
+        """A hash error in a promotion's completion reaches the caller and
+        leaves neither the fetched keys nor the failed one pending."""
+        fetched, failed = keys = to_keys([1, 2])
+        self._start_request()
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._commit_promotion(keys)
+        finished = self.secondary_tier1.get_finished_jobs
+
+        def partly_finished():
+            for job in finished():
+                yield JobResult(
+                    job_id=job.job_id, success=False, successful_keys=[fetched]
+                )
+
+        monkeypatch.setattr(self.secondary_tier1, "get_finished_jobs", partly_finished)
+        monkeypatch.setattr(
+            "vllm.v1.kv_offload.cpu.manager.slot_checksum",
+            MagicMock(side_effect=MemoryError("hash failed")),
+        )
+        with pytest.raises(MemoryError, match="hash failed"):
+            for _ in range(2):
+                self._simulate_on_schedule_end()
+
+        assert self.primary_tier._num_write_pending_chunks == 0
+        for key in keys:
+            assert self.primary_tier.lookup(key, _CTX) is LookupResult.MISS
+
     def test_promotion_failure_flags_request_while_live(self, manager_setup):
         """A promotion that fails while its request is still live marks the
         request so later lookups do not re-initiate promotions for it."""
@@ -3547,6 +3576,42 @@ class TestTieringOffloadingManager:
         assert self._cascaded_keys_for(ctx.req_id) == [{good, last}]
         assert self.primary_tier.lookup(corrupt, ctx) is LookupResult.MISS
 
+    @pytest.mark.parametrize("request_level", [False, True])
+    def test_cascade_claims_every_key_without_checksums(
+        self, manager_setup, monkeypatch, request_level
+    ):
+        """Without slot checksums nothing evicts a key between its store and
+        its claim, so a key the claim does not hold is an error."""
+        monkeypatch.setattr(self.primary_tier, "_integrity", None)
+        monkeypatch.setattr(self.primary_tier, "_kv_bytes", None)
+        keys = to_keys(range(2))
+        writer_ctx = self._start_in_flight_primary_write(keys)
+        ctx = writer_ctx
+        if request_level:
+            self.manager.complete_store(
+                keys, [16, 32], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            self._simulate_on_schedule_end()
+            ctx = self._make_request_level_request(monkeypatch, "req_cascade")
+
+        claim = self.manager._claim
+
+        def losing_claim(claimed, *args, **kwargs):
+            if self.primary_tier._policy.get(keys[1]) is not None:
+                self.primary_tier._policy.remove(keys[1])
+            return claim(claimed, *args, **kwargs)
+
+        monkeypatch.setattr(self.manager, "_claim", losing_claim)
+        with pytest.raises(AssertionError):
+            if request_level:
+                self.manager.prepare_store(
+                    keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+                )
+            else:
+                self.manager.complete_store(
+                    keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+                )
+
     def test_deferred_cascade_drops_a_key_corrupted_since_its_lookup(
         self, manager_setup, monkeypatch
     ):
@@ -4582,6 +4647,31 @@ def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
     assert primary.lookup(key, ReqContext(req_id="promoted")) is LookupResult.HIT
     stored = bytes(view[start : start + row_bytes])
     assert primary.verify_stored_slot(key, stored) is True
+
+
+def test_hash_error_in_complete_write_fails_the_write(monkeypatch):
+    """No caller completes a promotion twice, so a hash error releases every
+    chunk of the write before it is raised."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2)
+    )
+    keys = to_keys([1, 2])
+    assert primary.prepare_write(keys, {}, _CTX) is not None
+
+    def failing(key, *args):
+        if key == keys[1]:
+            raise MemoryError("hash failed")
+        return b"digest"
+
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.manager.slot_checksum", failing)
+    with pytest.raises(MemoryError, match="hash failed"):
+        primary.complete_write(keys, {}, _CTX)
+
+    assert primary._integrity == {}
+    assert primary._num_write_pending_chunks == 0
+    assert primary.get_num_available_chunks() == 2
+    for key in keys:
+        assert primary.lookup(key, _CTX) is LookupResult.MISS
 
 
 def test_tiering_manager_wires_cascade_cross_check(manager_lock):

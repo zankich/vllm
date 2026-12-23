@@ -102,7 +102,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
-                    "transfers (0.0 = idle, 1.0 = saturated). Sustained high "
+                    "transfers and by committed load plans "
+                    "(0.0 = idle, 1.0 = saturated). Sustained high "
                     "values indicate transfers (stores or promotions) may be "
                     "dropped due to insufficient capacity."
                 ),
@@ -117,8 +118,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by "
-                    "in-flight loads that have not yet "
-                    "completed (0.0 = idle, 1.0 = saturated)."
+                    "in-flight loads that have not yet completed and by the "
+                    "committed load plans of requests that have not started "
+                    "to load (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
             CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC: OffloadingGaugeMetadata(
