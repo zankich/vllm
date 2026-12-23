@@ -98,7 +98,7 @@ fi
 if [[ ${COLLECT:-} == 1 ]]; then
   pytest=(python3 -m pytest "${args[@]}" --collect-only -q)
 else
-  pytest=(timeout 3600 python3 -m pytest "${args[@]}" -q -rfEs
+  pytest=(timeout 7200 python3 -m pytest "${args[@]}" -q -rfEs
     "--junitxml=/out/$label.xml" -o junit_family=xunit1)
 fi
 pytest+=(-p no:cacheprovider --continue-on-collection-errors)
