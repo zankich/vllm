@@ -26,7 +26,7 @@ verified, and no `latest` tag is moved for them.
 
 ## Branches
 
-- `v0.36.0z-nightly`: current, on the upstream nightly `fc6955592016`. Carries the patches of `v0.35.0z` and `v0.35.0z-qwen4` that upstream has not absorbed, plus Mistral 5 on SM8x. Status: pending verification.
+- `v0.36.0z-nightly`: current, on the upstream nightly `fc6955592016`. Carries the patches of `v0.35.0z` and `v0.35.0z-qwen4` that upstream has not absorbed, plus Mistral 5 on SM8x. Status: pending verification. There is no `v0.36.0z` branch, see Rebase policy.
 - `v0.35.0z-qwen4`: previous nightly branch, on the upstream nightly `a7969e711d0c`
 - `v0.35.0z`: previous release branch, on the v0.35.0 tag
 - `v0.34.0z`: previous release branch, on the v0.34.0 tag
@@ -159,6 +159,13 @@ Each upstream release: check which patches upstream has absorbed
 (`git merge-base --is-ancestor <upstream-sha> <tag>`), re-port the rest.
 Patches here exist to be deleted: the permanent fixes are the
 fork-local ones until upstream takes them.
+
+Upstream `v0.36.0` is skipped. Its release branch left main at
+`v0.36.0rc0`, 564 commits before the nightly this branch sits on. Mistral 5
+entered main after that point and was never carried onto the release
+branch, so a port to the tag would move backwards and lose a model this
+fork serves. This branch stays the 0.36 line, and the next port targets
+the first upstream release that contains `fc6955592016`.
 
 <!-- fork-preamble-end -->
 
