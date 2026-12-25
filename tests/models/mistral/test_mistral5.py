@@ -1008,11 +1008,13 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
 
 
 def _mistral5_tiny_params(*, with_vision: bool) -> dict:
-    """Nano cut down to one GDP block and a dense FFN, so it builds on CPU."""
+    """Nano cut down to one GDP block and a dense FFN, so it builds on CPU. The
+    vocabulary is not a multiple of the head's padding, so the head has padding
+    rows."""
     params = _mistral5_nano_params(with_vision=with_vision)
     params.update(
         dim=64,
-        vocab_size=512,
+        vocab_size=500,
         n_layers=2,
         hybrid_layer_pattern="M-",
         quantization=None,
@@ -1093,7 +1095,8 @@ def test_mistral5_compute_logits_local_is_the_rank_vocab_shard(
     tmp_path: Path, dist_init, with_vision: bool
 ):
     """Batch-sharded sampling reads `compute_logits_local` from the served
-    model. On one rank the shard is the whole vocabulary."""
+    model. On one rank the shard is the whole vocabulary with the head's
+    padding, which `compute_logits` drops."""
     from vllm.model_executor.model_loader.utils import initialize_model
 
     vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=with_vision)
@@ -1102,9 +1105,11 @@ def test_mistral5_compute_logits_local_is_the_rank_vocab_shard(
     lm_head = (model.language_model if with_vision else model).lm_head
     hidden_states = _seed_head_and_hidden_states(lm_head, num_rows=4)
 
-    assert torch.equal(
-        model.compute_logits_local(hidden_states), model.compute_logits(hidden_states)
-    )
+    local = model.compute_logits_local(hidden_states)
+    logits = model.compute_logits(hidden_states)
+    vocab_size = logits.shape[-1]
+    assert local.shape[-1] == lm_head.num_embeddings_per_partition > vocab_size
+    assert torch.equal(local[:, :vocab_size], logits)
 
 
 @pytest.mark.parametrize(
