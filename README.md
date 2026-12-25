@@ -109,15 +109,17 @@ scales and the calibration tooling.
 
 ## Mistral 5 patches
 
-Upstream serves Mistral 5 on SM90 and up. These nine commits run it on
+Upstream serves Mistral 5 on SM90 and up. These eleven commits run it on
 SM8x, keep the prefix cache of `/v1/messages` clients that send a system
-message with every turn and make the thinking budget work.
+message with every turn, make the thinking budget work and opt the model
+in to upstream's rank-local sampling under tensor parallelism.
 
 | commits | what they do | origin | status |
 | --- | --- | --- | --- |
 | `[Model] Score the FP8 DSA indexer on SM8x with the SM80 CuTe DSL logits`, `[Model] Allow Mistral 5 on SM8x with a 16-bit KV cache`, `[Test] Assert the Mistral 5 MXFP4 expert backend resolves to Marlin on SM86`, `[Model] Support the Mistral 5 fp8_ds_mla KV cache on SM8x`, `[Test] Compare Mistral 5 FP8 and BF16 sparse MQA on order-exact inputs` | DeepGEMM has no SM8x kernels for the sparse indexer and Triton has no FP8 E4M3 below SM89. The indexer now scores on the SM80 CuTe DSL kernel there, and the Mistral 5 kernels encode and decode E4M3 with integer operations that match the SM89 conversions bit for bit. Both a 16-bit and an `fp8_ds_mla` KV cache serve. On SM8x the indexer supports the FP8 index cache only, without candidate blocks or context parallelism | fork-local | carried, GPU check pending |
 | `[Frontend] Keep inline system turns that close themselves in /v1/messages`, `[Frontend] Render a Mistral system message after a turn as a user turn` | a system message in the middle of a conversation was merged into the leading system prompt, so every per-turn reminder changed the prompt prefix and missed the prefix cache. It now stays in place for Mistral tokenizers that render it as its own block. `mistral_common` rejects a system message right after an assistant or tool message, so that one renders as a user turn at its position | fork-local | carried |
 | `[Bugfix] Match Mistral reasoning markers by special token ID`, `[Test] Pin the Mistral reasoning config test to one tokenizer` | the Mistral tokenizer encodes `[THINK]` and `[/THINK]` as literal text, so the reasoning config held token IDs that never appear in a request and `thinking_token_budget` had no effect. The markers now map to their special token IDs | fork-local, upstream has [#76178](https://github.com/vllm-project/vllm/pull/76178), [#75145](https://github.com/vllm-project/vllm/pull/75145) and [#64372](https://github.com/vllm-project/vllm/pull/64372) open for the same bug | carried, dropped once upstream takes one |
+| `mistral5: opt in to draft local argmax and batch-sharded sampling`, `mistral5: make the shard test tell a shard from gathered logits` | under tensor parallelism every draft and target step gathered logits over the full vocabulary from all ranks, because the Mistral 5 classes implemented neither of upstream's opt-in hooks. The MTP drafter now implements `get_top_tokens`, so `use_local_argmax_reduction` in `--speculative-config` exchanges one value and index pair per rank and row for a greedy draft. The text model implements `compute_logits_local` and the Pixtral wrapper forwards it, so with `--enable-batch-sharded-sampling` each rank samples its own slice of the batch. Both stay off unless configured | fork-local | new |
 
 ## Gemma-4 patches
 
