@@ -3,13 +3,23 @@
 """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
 import copy
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.kernels.triton_compile import SM86_SHARED_MEMORY_BYTES, compile_launches
+from vllm.config import (
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
@@ -995,6 +1005,106 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+def _mistral5_tiny_params(*, with_vision: bool) -> dict:
+    """Nano cut down to one GDP block and a dense FFN, so it builds on CPU."""
+    params = _mistral5_nano_params(with_vision=with_vision)
+    params.update(
+        dim=64,
+        vocab_size=512,
+        n_layers=2,
+        hybrid_layer_pattern="M-",
+        quantization=None,
+        max_seq_len=4096,
+        max_position_embeddings=4096,
+        dtype="bfloat16",
+    )
+    params["dsa"]["sharing"] = "off,off"
+    params["mtp"]["dsa"] = {"topk": 16, "n_heads": 2, "head_dim": 16}
+    if with_vision:
+        params["multimodal"]["vision_encoder_args"].update(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+        )
+    return params
+
+
+def _mistral5_tiny_vllm_config(tmp_path: Path, *, with_vision: bool) -> VllmConfig:
+    params = _mistral5_tiny_params(with_vision=with_vision)
+    (tmp_path / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    model_config = ModelConfig(
+        model=str(tmp_path), config_format="mistral", skip_tokenizer_init=True
+    )
+    return create_test_vllm_config(
+        model_config=model_config,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+
+
+def _seed_head_and_hidden_states(
+    lm_head: torch.nn.Module, num_rows: int
+) -> torch.Tensor:
+    """Fill the head, which construction leaves uninitialized, and its inputs."""
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        lm_head.weight.normal_(generator=generator)
+    hidden_states = torch.randn(num_rows, lm_head.weight.shape[1], generator=generator)
+    return hidden_states.to(torch.bfloat16)
+
+
+@pytest.fixture
+def workspace():
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        reset_workspace_manager,
+    )
+
+    init_workspace_manager(torch.device(current_platform.device_type))
+    yield
+    reset_workspace_manager()
+
+
+def test_mistral5_mtp_local_argmax_picks_the_greedy_draft_token(
+    tmp_path: Path, dist_init, workspace
+):
+    """`use_local_argmax_reduction` drafts through `get_top_tokens`, which must
+    select the token a greedy draft takes from `compute_logits`."""
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
+
+    vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=False)
+    with set_current_vllm_config(vllm_config):
+        draft = Mistral5MTP(vllm_config=vllm_config)
+    hidden_states = _seed_head_and_hidden_states(draft.lm_head, num_rows=8)
+
+    greedy = draft.compute_logits(hidden_states).argmax(dim=-1)
+    assert torch.equal(draft.get_top_tokens(hidden_states), greedy)
+
+
+@pytest.mark.parametrize("with_vision", [False, True], ids=["text", "pixtral"])
+def test_mistral5_compute_logits_local_is_the_rank_vocab_shard(
+    tmp_path: Path, dist_init, with_vision: bool
+):
+    """Batch-sharded sampling reads `compute_logits_local` from the served
+    model. On one rank the shard is the whole vocabulary."""
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=with_vision)
+    with set_current_vllm_config(vllm_config):
+        model = initialize_model(vllm_config)
+    lm_head = (model.language_model if with_vision else model).lm_head
+    hidden_states = _seed_head_and_hidden_states(lm_head, num_rows=4)
+
+    assert torch.equal(
+        model.compute_logits_local(hidden_states), model.compute_logits(hidden_states)
+    )
 
 
 @pytest.mark.parametrize(
