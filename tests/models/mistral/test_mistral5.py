@@ -14,6 +14,7 @@ import torch
 from tests.config_utils import create_test_vllm_config
 from tests.kernels.triton_compile import SM86_SHARED_MEMORY_BYTES, compile_launches
 from vllm.config import (
+    CompilationMode,
     ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
@@ -1010,7 +1011,8 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
 def _mistral5_tiny_params(*, with_vision: bool) -> dict:
     """Nano cut down to one GDP block and a dense FFN, so it builds on CPU. The
     vocabulary is not a multiple of the head's padding, so the head has padding
-    rows."""
+    rows. The draft has two layers and a BF16 indexer, as the FP8 one needs
+    128-wide heads."""
     params = _mistral5_nano_params(with_vision=with_vision)
     params.update(
         dim=64,
@@ -1023,7 +1025,13 @@ def _mistral5_tiny_params(*, with_vision: bool) -> dict:
         dtype="bfloat16",
     )
     params["dsa"]["sharing"] = "off,off"
-    params["mtp"]["dsa"] = {"topk": 16, "n_heads": 2, "head_dim": 16}
+    params["mtp"]["n_layers"] = 2
+    params["mtp"]["dsa"] = {
+        "topk": 16,
+        "n_heads": 2,
+        "head_dim": 16,
+        "fp8_indexer": False,
+    }
     if with_vision:
         params["multimodal"]["vision_encoder_args"].update(
             hidden_size=32,
@@ -1088,6 +1096,97 @@ def test_mistral5_mtp_local_argmax_picks_the_greedy_draft_token(
 
     greedy = draft.compute_logits(hidden_states).argmax(dim=-1)
     assert torch.equal(draft.get_top_tokens(hidden_states), greedy)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_mistral5_mtp_prefill_finishes_only_the_sampled_rows(
+    tmp_path: Path, dist_init, workspace
+):
+    """The speculator samples a draft prefill at its last-token rows. Once the
+    attention has taken every row, a step of at least twice those rows runs the
+    output projection and the FFN on them alone and returns there what a
+    forward of every row does. A smaller step, as a draft decode step is, keeps
+    every row."""
+    from vllm.forward_context import set_forward_context
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
+
+    vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=False)
+    with set_current_vllm_config(vllm_config):
+        draft = Mistral5MTP(vllm_config=vllm_config).to("cuda", torch.bfloat16)
+    layer = list(draft.model.layers.values())[-1]
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in draft.parameters():
+            param.normal_(std=0.1)
+        # A GEMM rounds a row differently at another batch size. With one
+        # weight per output its sums are exact, so the rows compare exactly.
+        for linear in (layer.self_attn.o_proj, layer.mlp.w1, layer.mlp.w2):
+            linear.weight.mul_(torch.eye(*linear.weight.shape, device="cuda"))
+    rows = torch.tensor([7, 2, 8, 0, 0], device="cuda")
+    num_tokens, hidden_size = 2 * len(rows), draft.config.hidden_size
+    input_ids = torch.randint(draft.config.vocab_size, (num_tokens,), device="cuda")
+    positions = torch.arange(num_tokens, device="cuda")
+    hidden_states = torch.randn(
+        num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+
+    @torch.inference_mode()
+    def forward(n: int) -> torch.Tensor:
+        with set_forward_context(None, vllm_config, num_tokens=n):
+            return draft(input_ids[:n], positions[:n], hidden_states[:n])
+
+    # Without attention metadata the attention returns zeros, which would hide
+    # its row pick: give each row its own output.
+    layer.self_attn.attn.register_forward_hook(
+        lambda _, __, out: out.copy_(torch.arange(out.numel()).view_as(out).sin())
+    )
+    want = forward(num_tokens)
+    seen: list[int] = []
+    for module in (layer.self_attn.o_proj, layer.mlp):
+        module.register_forward_pre_hook(lambda _, args: seen.append(len(args[0])))
+    draft.model.set_prefill_rows(rows)
+
+    got = forward(num_tokens)
+    assert seen == [len(rows)] * 2
+    torch.testing.assert_close(got[rows], want[rows], rtol=0, atol=0)
+
+    seen.clear()
+    forward(num_tokens - 1)
+    assert seen == [num_tokens - 1] * 2
+
+
+@pytest.mark.parametrize(
+    "section, field, value",
+    [
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("compilation_config", "mode", CompilationMode.VLLM_COMPILE),
+    ],
+    ids=["pcp", "dp", "compile"],
+)
+def test_mistral5_mtp_declines_prefill_rows_under_pcp_dp_and_compile(
+    tmp_path: Path, dist_init, workspace, section: str, field: str, value: Any
+):
+    """PCP shards a draft prefill away from the speculator's rows, the MoE
+    exchange across DP ranks is sized by the step's rows and a torch.compile
+    trace keeps one branch for every step size, so the draft takes the rows
+    under none of them."""
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
+
+    rows = torch.zeros(4, dtype=torch.int64)
+
+    def takes_rows(changed: bool) -> bool:
+        vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=False)
+        vllm_config.compilation_config.mode = CompilationMode.NONE
+        if changed:
+            setattr(getattr(vllm_config, section), field, value)
+        with set_current_vllm_config(vllm_config):
+            draft = Mistral5MTP(vllm_config=vllm_config)
+        draft.model.set_prefill_rows(rows)
+        return draft.model.prefill_rows is rows
+
+    assert takes_rows(changed=False)
+    assert not takes_rows(changed=True)
 
 
 @pytest.mark.parametrize("with_vision", [False, True], ids=["text", "pixtral"])

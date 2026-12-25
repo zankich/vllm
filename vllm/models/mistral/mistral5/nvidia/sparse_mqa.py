@@ -792,7 +792,9 @@ class MistralSparseMQAAttention(nn.Module):
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         normed_hidden_states: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`rows`: project only these rows of the attention output."""
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
         if self.indexer is not None:
@@ -804,5 +806,7 @@ class MistralSparseMQAAttention(nn.Module):
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
         attn_output = self.attn(query, key, value)
+        if rows is not None:
+            attn_output = attn_output[rows]
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output
