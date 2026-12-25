@@ -269,10 +269,13 @@ class Mistral5MTPModel(nn.Module):
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
-        # PCP shards a draft prefill away from the speculator's rows, and a
+        # PCP shards a draft prefill away from the speculator's rows, the MoE
+        # exchange across DP ranks is sized by the step's rows, and a
         # torch.compile trace keeps one branch for every step size.
+        parallel_config = vllm_config.parallel_config
         self.takes_prefill_rows = (
-            vllm_config.parallel_config.prefill_context_parallel_size == 1
+            parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
             and vllm_config.compilation_config.mode == CompilationMode.NONE
         )
         self.prefill_rows: torch.Tensor | None = None
@@ -302,14 +305,10 @@ class Mistral5MTPModel(nn.Module):
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
         num_tokens = x.shape[0]
-        # The speculator samples a draft prefill at `prefill_rows` and a decode
-        # step, where those are stale, at its first rows. Finishing both sets
-        # serves either step, once that halves the rows.
+        # A draft decode step has a row per request, so a step twice the size
+        # of `prefill_rows` is a prefill, which is sampled at those rows alone.
         rows = self.prefill_rows
-        if rows is not None and num_tokens >= 4 * rows.shape[0]:
-            first_rows = torch.arange(rows.shape[0], device=rows.device)
-            rows = torch.cat((first_rows, rows.clamp(max=num_tokens - 1)))
-        else:
+        if rows is not None and num_tokens < 2 * rows.shape[0]:
             rows = None
         residual: torch.Tensor | None = None
         last_layer = self.config.num_hidden_layers - 1
