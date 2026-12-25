@@ -1113,10 +1113,15 @@ def test_mistral5_mtp_prefill_finishes_only_the_sampled_rows(
     vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=False)
     with set_current_vllm_config(vllm_config):
         draft = Mistral5MTP(vllm_config=vllm_config).to("cuda", torch.bfloat16)
+    layer = list(draft.model.layers.values())[-1]
     torch.manual_seed(0)
     with torch.no_grad():
         for param in draft.parameters():
             param.normal_(std=0.1)
+        # A GEMM rounds a row differently at another batch size. With one
+        # weight per output its sums are exact, so the rows compare exactly.
+        for linear in (layer.self_attn.o_proj, layer.mlp.w1, layer.mlp.w2):
+            linear.weight.mul_(torch.eye(*linear.weight.shape, device="cuda"))
     rows = torch.tensor([7, 2, 8, 0, 0], device="cuda")
     num_tokens, hidden_size = 2 * len(rows), draft.config.hidden_size
     input_ids = torch.randint(draft.config.vocab_size, (num_tokens,), device="cuda")
@@ -1130,7 +1135,6 @@ def test_mistral5_mtp_prefill_finishes_only_the_sampled_rows(
         with set_forward_context(None, vllm_config, num_tokens=n):
             return draft(input_ids[:n], positions[:n], hidden_states[:n])
 
-    layer = list(draft.model.layers.values())[-1]
     # Without attention metadata the attention returns zeros, which would hide
     # its row pick: give each row its own output.
     layer.self_attn.attn.register_forward_hook(
@@ -1144,7 +1148,7 @@ def test_mistral5_mtp_prefill_finishes_only_the_sampled_rows(
 
     got = forward(num_tokens)
     assert seen == [len(rows)] * 2
-    torch.testing.assert_close(got[rows], want[rows])
+    torch.testing.assert_close(got[rows], want[rows], rtol=0, atol=0)
 
     seen.clear()
     forward(num_tokens - 1)
