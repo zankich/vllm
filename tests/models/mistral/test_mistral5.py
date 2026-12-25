@@ -1010,7 +1010,8 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
 def _mistral5_tiny_params(*, with_vision: bool) -> dict:
     """Nano cut down to one GDP block and a dense FFN, so it builds on CPU. The
     vocabulary is not a multiple of the head's padding, so the head has padding
-    rows."""
+    rows. The draft has two layers and a BF16 indexer, as the FP8 one needs
+    128-wide heads."""
     params = _mistral5_nano_params(with_vision=with_vision)
     params.update(
         dim=64,
@@ -1023,7 +1024,13 @@ def _mistral5_tiny_params(*, with_vision: bool) -> dict:
         dtype="bfloat16",
     )
     params["dsa"]["sharing"] = "off,off"
-    params["mtp"]["dsa"] = {"topk": 16, "n_heads": 2, "head_dim": 16}
+    params["mtp"]["n_layers"] = 2
+    params["mtp"]["dsa"] = {
+        "topk": 16,
+        "n_heads": 2,
+        "head_dim": 16,
+        "fp8_indexer": False,
+    }
     if with_vision:
         params["multimodal"]["vision_encoder_args"].update(
             hidden_size=32,
@@ -1088,6 +1095,60 @@ def test_mistral5_mtp_local_argmax_picks_the_greedy_draft_token(
 
     greedy = draft.compute_logits(hidden_states).argmax(dim=-1)
     assert torch.equal(draft.get_top_tokens(hidden_states), greedy)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_mistral5_mtp_prefill_finishes_only_the_sampled_rows(
+    tmp_path: Path, dist_init, workspace
+):
+    """The speculator samples a draft prefill at its last-token rows and a draft
+    decode step at its first rows. Once the attention has taken every row, a
+    step that this halves runs the output projection and the FFN on those two
+    sets alone and returns there what a forward of every row does, also when
+    the last-token rows are stale and lie past the step. Other steps keep
+    every row."""
+    from vllm.forward_context import set_forward_context
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
+
+    vllm_config = _mistral5_tiny_vllm_config(tmp_path, with_vision=False)
+    with set_current_vllm_config(vllm_config):
+        draft = Mistral5MTP(vllm_config=vllm_config).to("cuda", torch.bfloat16)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in draft.parameters():
+            param.normal_(std=0.1)
+    num_tokens, hidden_size = 24, draft.config.hidden_size
+    input_ids = torch.randint(draft.config.vocab_size, (num_tokens,), device="cuda")
+    positions = torch.arange(num_tokens, device="cuda")
+    hidden_states = torch.randn(
+        num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+
+    @torch.inference_mode()
+    def forward(n: int) -> torch.Tensor:
+        with set_forward_context(None, vllm_config, num_tokens=n):
+            return draft(input_ids[:n], positions[:n], hidden_states[:n])
+
+    want = forward(num_tokens)
+    layer = list(draft.model.layers.values())[-1]
+    seen: list[int] = []
+    for module in (layer.self_attn.o_proj, layer.mlp):
+        module.register_forward_pre_hook(lambda _, args: seen.append(len(args[0])))
+    rows = torch.tensor([7, 2, 23, 0, 0], device="cuda")
+    draft.model.set_prefill_rows(rows)
+    sampled = torch.cat((torch.arange(len(rows), device="cuda"), rows))
+
+    got = forward(num_tokens)
+    assert seen == [len(sampled)] * 2
+    torch.testing.assert_close(got[sampled], want[sampled])
+
+    rows.fill_(num_tokens)
+    got = forward(num_tokens)
+    torch.testing.assert_close(got[: len(rows)], want[: len(rows)])
+
+    seen.clear()
+    forward(len(rows))
+    assert seen == [len(rows)] * 2
 
 
 @pytest.mark.parametrize("with_vision", [False, True], ids=["text", "pixtral"])

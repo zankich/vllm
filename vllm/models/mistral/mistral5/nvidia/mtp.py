@@ -12,7 +12,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -163,17 +163,21 @@ class Mistral5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`rows`: finish only these rows once the attention has taken them all."""
         if residual is None:
             residual = hidden_states
             normed_attn = self.input_layernorm(hidden_states)
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
+        if rows is not None:
+            residual = residual[rows]
 
         # The shortcut reads the pre-attention residual, which
         # post_attention_layernorm may update in place.
         shortcut_in = residual.clone() if self.has_shortcut else None
-        attn_out = self.self_attn(normed_attn)
+        attn_out = self.self_attn(normed_attn, rows=rows)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -265,6 +269,18 @@ class Mistral5MTPModel(nn.Module):
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+        # PCP shards a draft prefill away from the speculator's rows, and a
+        # torch.compile trace keeps one branch for every step size.
+        self.takes_prefill_rows = (
+            vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.compilation_config.mode == CompilationMode.NONE
+        )
+        self.prefill_rows: torch.Tensor | None = None
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """The speculator's [max_num_reqs] last-token rows of a draft prefill."""
+        if self.takes_prefill_rows:
+            self.prefill_rows = rows
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -285,12 +301,25 @@ class Mistral5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        num_tokens = x.shape[0]
+        # The speculator samples a draft prefill at `prefill_rows` and a decode
+        # step, where those are stale, at its first rows. Finishing both sets
+        # serves either step, once that halves the rows.
+        rows = self.prefill_rows
+        if rows is not None and num_tokens >= 4 * rows.shape[0]:
+            first_rows = torch.arange(rows.shape[0], device=rows.device)
+            rows = torch.cat((first_rows, rows.clamp(max=num_tokens - 1)))
+        else:
+            rows = None
         residual: torch.Tensor | None = None
+        last_layer = self.config.num_hidden_layers - 1
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
+            x, residual = layer(x, residual, rows if i == last_layer else None)
         if residual is not None:
             x, _ = self.norm(x, residual)
+            if rows is not None:
+                x = x.new_empty(num_tokens, x.shape[1]).index_copy_(0, rows, x)
         else:
             x = self.norm(x)
         return x
