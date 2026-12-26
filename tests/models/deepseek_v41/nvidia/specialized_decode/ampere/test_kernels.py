@@ -5,7 +5,8 @@
 * the FP4 quantizers (indexer queries, index keys, NVFP4 compressed records)
   and the BF16x2 FP8/FP4 decoders bitwise;
 * the indexer logits, ragged and paged, up to the FP32 summation order, the
-  paged ones split over CTAs;
+  paged ones split over CTAs, and rows packed into one CTA bitwise against
+  each row alone;
 * the decode top-k and candidate-block selection exactly, ties included;
 * a candidate consumer's compact logits bitwise against the dense ones, and
   its top-k the same keys as over the masked dense row; on SM90's FP8 cache
@@ -223,6 +224,7 @@ def _index_key_cache(blocks: int, block_size: int) -> torch.Tensor:
         (32, 64, None, 3),
         (64, 64, None, 3),
         (32, 32, 1, 3),
+        (4, 64, None, 3),
     ],
 )
 def test_paged_logits(heads, block_size, splits, group):
@@ -404,10 +406,20 @@ def test_candidate_logits_fp8(next_n):
             assert torch.equal(chosen.sort().values, best.sort().values)
 
 
-@pytest.mark.parametrize("heads", [16, 32])
-def test_ragged_logits_fp8(heads):
+def _pad_heads(q: torch.Tensor, weights: torch.Tensor):
+    """FP8 queries `[rows, heads, 128]` and their weights with zero heads
+    appended up to a multiple of 16."""
+    pad = -q.shape[1] % 16
+    padded = torch.nn.functional.pad(q.view(torch.uint8), (0, 0, 0, pad))
+    return padded.view(q.dtype), torch.nn.functional.pad(weights, (0, pad))
+
+
+# 37 rows leave the last group of 16 or 2 rows short.
+@pytest.mark.parametrize("heads,group", [(16, 1), (32, 1), (4, 1), (4, 16), (32, 2)])
+def test_ragged_logits_fp8(heads, group):
     """Ragged logits of FP8 queries against gathered FP8 keys with FP32
-    scales (SM90's index cache rows), against the FP32 reference."""
+    scales (SM90's index cache rows), against the FP32 reference, and packed
+    rows bitwise against each row alone."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
 
     torch.manual_seed(0)
@@ -420,12 +432,22 @@ def test_ragged_logits_fp8(heads):
     k_rows = k_values.float() * scales[:, None]
     weights = torch.randn(rows, heads, device=DEVICE)
     starts = torch.randint(0, 300, (rows,), device=DEVICE, dtype=torch.int32)
+    starts = starts[torch.arange(rows, device=DEVICE) // group * group]
     lengths = torch.randint(0, 600, (rows,), device=DEVICE, dtype=torch.int32)
     ends = (starts + lengths).clamp(max=keys)
     max_len = int((ends - starts).max())
+    keys_and_rows = (starts, ends, max_len)
     got = mqa_logits.mqa_logits(
-        q, None, k_values, k_scales, weights, starts, ends, max_len
+        q, None, k_values, k_scales, weights, *keys_and_rows, group
     )
+    if heads == 4 or group > 1:
+        padded_q, padded_weights = _pad_heads(q, weights)
+        alone = mqa_logits.mqa_logits(
+            padded_q, None, k_values, k_scales, padded_weights, *keys_and_rows
+        )
+        for row in range(rows):
+            n = int(ends[row] - starts[row])
+            assert torch.equal(got[row, :n], alone[row, :n])
     full = torch.einsum("mh,mhn->mn", weights, torch.relu(q.float() @ k_rows.T))
     want = torch.zeros(rows, max_len, device=DEVICE)
     for row in range(rows):
@@ -433,10 +455,12 @@ def test_ragged_logits_fp8(heads):
     _assert_rows_close(got, want, ends - starts, 1e-4)
 
 
-@pytest.mark.parametrize("heads,next_n", [(16, 1), (32, 1), (16, 2)])
-def test_paged_logits_fp8(heads, next_n):
+@pytest.mark.parametrize(
+    "heads,next_n,group", [(16, 1, 1), (32, 1, 1), (16, 2, 1), (4, 1, 1), (4, 3, 3)]
+)
+def test_paged_logits_fp8(heads, next_n, group):
     """Paged logits of FP8 queries against SM90's FP8 cache, against the
-    FP32 reference."""
+    FP32 reference, and packed rows bitwise against each row alone."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
 
     torch.manual_seed(0)
@@ -449,9 +473,16 @@ def test_paged_logits_fp8(heads, next_n):
     lens[0] = max_len
     q = torch.randn(rows, heads, 128, device=DEVICE).to(torch.float8_e4m3fn)
     weights = torch.randn(rows, heads, device=DEVICE)
-    got = mqa_logits.paged_mqa_logits(
-        q, None, cache, weights, lens, table, next_n, max_len
-    )
+    paged = (lens, table, next_n, max_len)
+    got = mqa_logits.paged_mqa_logits(q, None, cache, weights, *paged, group=group)
+    if heads == 4:
+        padded_q, padded_weights = _pad_heads(q, weights)
+        alone = mqa_logits.paged_mqa_logits(
+            padded_q, None, cache, padded_weights, *paged
+        )
+        for row in range(rows):
+            n = int(lens[row])
+            assert torch.equal(got[row, :n], alone[row, :n])
     want = torch.zeros(rows, max_len, device=DEVICE)
     for row in range(rows):
         n = int(lens[row])

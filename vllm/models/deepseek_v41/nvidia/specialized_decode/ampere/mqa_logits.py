@@ -24,12 +24,15 @@ for the longest rows wastes nothing on shorter ones. Prefill passes enough
 splits for at most 8 tiles per CTA; decode passes splits for a few CTAs per
 SM, whatever the logits width.
 
-A speculative decode step scores several tokens of each request against the
-same keys. A decode launch may group `group` consecutive rows (equal block
-tables) into one CTA: its query tile is `[group * H, 128]`, each key tile
-is decoded once for the group, and the tile range covers the group's longest
-row. Every row's scores are summed in the same order as alone, so grouping
-changes no bit.
+The tokens of a prefill chunk, or of a request's speculative decode step, are
+scored against the same keys. A launch may group `group` consecutive rows
+(equal starts or block tables) into one CTA: its query tile is
+`[group * H, 128]`, each key tile is decoded once for the group, and the tile
+range covers the group's longest row. Every row's scores are summed in the same
+order as alone, so grouping changes no bit.
+
+`H` is a multiple of 16, the heads of one `mma.sync`, or 4: then four rows of a
+group share a 16-head block, and the query tile is filled up with zero heads.
 
 The keys come from one of two sources, chosen at compile time:
 
@@ -128,8 +131,8 @@ class MqaLogits:
         group: int = 1,
         fp8: bool = False,
     ):
-        assert heads % 16 == 0 and heads <= MAX_HEADS
-        assert group == 1 or (paged and group * heads <= THREADS)
+        assert heads == 4 or (heads % 16 == 0 and heads <= MAX_HEADS)
+        assert group * heads <= THREADS
         assert candidate_block == 0 or (
             paged and group == 1 and KEYS % candidate_block == 0
         )
@@ -141,6 +144,12 @@ class MqaLogits:
         self.candidate_block = candidate_block
         # FP8 keys and queries in place of MXFP4.
         self.fp8 = fp8
+        # The query tile's heads: the group's, in whole 16-head blocks.
+        self.tile_heads = (group * heads + 15) // 16 * 16
+        # A thread sums its scores in slots of 8 heads (two rows of 4) or of one
+        # row; the lanes that hold one row's scores add their slots up.
+        self.slot_heads = max(heads, 8)
+        self.row_lanes = 4 * min(heads, 8)
 
     @cute.jit
     def __call__(
@@ -170,16 +179,16 @@ class MqaLogits:
         atom = cute.make_composed_layout(
             cute.make_swizzle(3, 3, 3), 0, cute.make_layout((8, 64), stride=(64, 1))
         )
-        q_layout = cute.tile_to_shape(atom, (self.group * self.heads, DIM), (0, 1))
+        q_layout = cute.tile_to_shape(atom, (self.tile_heads, DIM), (0, 1))
         k_layout = cute.tile_to_shape(atom, (KEYS, DIM), (0, 1))
 
         @cute.struct
         class Storage:
             q: cute.struct.Align[
-                cute.struct.MemRange[BFloat16, self.group * self.heads * DIM], 1024
+                cute.struct.MemRange[BFloat16, self.tile_heads * DIM], 1024
             ]
             k: cute.struct.Align[cute.struct.MemRange[BFloat16, KEYS * DIM], 1024]
-            w: cute.struct.MemRange[Float32, self.group * self.heads]
+            w: cute.struct.MemRange[Float32, self.tile_heads]
             # A tile's key scales (FP8) or ones (compact MXFP4); 0: no key.
             scale: cute.struct.MemRange[Float32, KEYS]
 
@@ -214,12 +223,17 @@ class MqaLogits:
             next_n,
             candidate_stride,
             candidate_count,
+            rows,
             q_layout,
             k_layout,
             store,
             tiled_mma,
             Storage,
-        ).launch(grid=(splits, rows, 1), block=[THREADS, 1, 1], stream=stream)
+        ).launch(
+            grid=(splits, (rows + self.group - 1) // self.group, 1),
+            block=[THREADS, 1, 1],
+            stream=stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -242,6 +256,7 @@ class MqaLogits:
         next_n: Int32,
         candidate_stride: Int32,
         candidate_count: Int32,
+        rows: Int32,
         q_layout: cute.ComposedLayout,
         k_layout: cute.ComposedLayout,
         store: cute.TiledCopy,
@@ -253,21 +268,28 @@ class MqaLogits:
         splits, _, _ = cute.arch.grid_dim()
         heads = self.heads
         group = self.group
+        tile_heads = self.tile_heads
+        slots = tile_heads // self.slot_heads
+        slot_rows = 32 // self.row_lanes
         row = row_group * group
+        # A ragged launch's last group may be short.
+        group_rows = Int32(group)
+        if cutlass.const_expr(not self.paged and group > 1):
+            group_rows = cutlass.min(rows - row, group)
 
         # Each row's key range [start, end) and its output columns from 0;
         # the rows of a group share their start and keys.
         start = Int32(0)
         if cutlass.const_expr(not self.paged):
             start = load_s32(row_starts + Int64(row) * 4)
-        lengths = [
-            load_s32(row_ends + Int64(row + r) * 4) - start for r in range(group)
-        ]
-        length = lengths[0]
-        row_lengths = cute.make_rmem_tensor(cute.make_layout(group), Int32)
+        row_lengths = cute.make_rmem_tensor(cute.make_layout(slots * slot_rows), Int32)
+        row_lengths.fill(0)
         for r in cutlass.range_constexpr(group):
-            length = cutlass.max(length, lengths[r])
-            row_lengths[r] = lengths[r]
+            if r < group_rows:
+                row_lengths[r] = load_s32(row_ends + Int64(row + r) * 4) - start
+        length = row_lengths[0]
+        for r in cutlass.range_constexpr(1, group):
+            length = cutlass.max(length, row_lengths[r])
         block = self.candidate_block
         # Per-key scales: FP8 keys, or compact rows' missing keys.
         scaled = self.fp8 or block > 0
@@ -287,36 +309,41 @@ class MqaLogits:
             storage = smem.allocate(Storage)
             sQ = storage.q.get_tensor(q_layout)
             sK = storage.k.get_tensor(k_layout)
-            sW = storage.w.get_tensor(cute.make_layout(group * heads))
+            sW = storage.w.get_tensor(cute.make_layout(tile_heads))
             sScale = storage.scale.get_tensor(cute.make_layout(KEYS))
 
             thr_store = store.get_slice(tid)
             chunk = tid % 16
-            # ---- the rows' queries, row r's heads at r * heads ----
+            # ---- the rows' queries, row r's heads at r * heads, then zeros ----
+            group_heads = group_rows * heads
             tQsQ = thr_store.partition_D(sQ)
             rQ = cute.make_rmem_tensor_like(tQsQ, BFloat16)
-            for m in cutlass.range_constexpr(group * heads // 16):
-                item = Int64(row) * heads + tid // 16 + 16 * m
-                if cutlass.const_expr(self.fp8):
-                    _decode_e4m3_chunk(q_values + item * DIM, chunk, rQ[None, m, None])
+            for m in cutlass.range_constexpr(tile_heads // 16):
+                head = tid // 16 + 16 * m
+                item = Int64(row) * heads + head
+                query = rQ[None, m, None]
+                if head < group_heads:
+                    if cutlass.const_expr(self.fp8):
+                        _decode_e4m3_chunk(q_values + item * DIM, chunk, query)
+                    else:
+                        _decode_mxfp4_chunk(
+                            q_values + item * 64, q_scales + item * 4, chunk, query
+                        )
                 else:
-                    _decode_mxfp4_chunk(
-                        q_values + item * 64,
-                        q_scales + item * 4,
-                        chunk,
-                        rQ[None, m, None],
-                    )
+                    query.fill(0)
             cute.copy(store, rQ, tQsQ)
-            if tid < group * heads:
+            if tid < group_heads:
                 gW = cute.make_tensor(
                     weights + Int64(row) * heads, cute.make_layout(group * heads)
                 )
                 sW[tid] = Float32(gW[tid])
+            elif tid < tile_heads:
+                sW[tid] = Float32(0.0)
 
             thr_mma = tiled_mma.get_slice(tid)
             tSrQ = thr_mma.make_fragment_A(thr_mma.partition_A(sQ))
             tSrK = thr_mma.make_fragment_B(thr_mma.partition_B(sK))
-            tScS = thr_mma.partition_C(cute.make_identity_tensor((group * heads, KEYS)))
+            tScS = thr_mma.partition_C(cute.make_identity_tensor((tile_heads, KEYS)))
             copy_a = cute.make_tiled_copy_A(
                 cute.make_copy_atom(
                     warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), BFloat16
@@ -414,7 +441,7 @@ class MqaLogits:
 
                 # ---- S = Q K^T, then sum_h w_h relu(S) ----
                 acc = cute.make_rmem_tensor(
-                    thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                    thr_mma.partition_shape_C((tile_heads, KEYS)), Float32
                 )
                 acc.fill(0.0)
                 for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
@@ -429,24 +456,28 @@ class MqaLogits:
                     )
                 # A thread holds rows g, g + 8 of each 16-head block and columns
                 # 2t, 2t + 1 of its warp's 8 keys (g = lane / 4, t = lane % 4).
-                # Value i is in the 16-head block i // 4 of row
-                # (i // 4) * 16 // heads.
-                sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
+                # Value i is in row g + i % 4 // 2 * 8 of block i // 4.
+                sums = cute.make_rmem_tensor(cute.make_layout(2 * slots), Float32)
                 sums.fill(0.0)
                 for i in cutlass.range_constexpr(cute.size(acc)):
                     head, column = tScS[i]
-                    r = (i // 4) * 16 // heads
+                    s = (i // 4 * 16 + i % 4 // 2 * 8) // self.slot_heads
                     score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
-                    sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
-                for r in cutlass.range_constexpr(group):
+                    sums[2 * s + column % 2] = sums[2 * s + column % 2] + score
+                for s in cutlass.range_constexpr(slots):
+                    r = s * slot_rows + lane // self.row_lanes
+                    row_length = row_lengths[s * slot_rows]
+                    if cutlass.const_expr(slot_rows == 2):  # noqa: SIM102
+                        if lane >= self.row_lanes:
+                            row_length = row_lengths[s * slot_rows + 1]
                     for j in cutlass.range_constexpr(2):
-                        total = sums[2 * r + j]
-                        for offset in cutlass.range_constexpr(3):
+                        total = sums[2 * s + j]
+                        for offset in cutlass.range_constexpr(4 - slot_rows):
                             total = total + cute.arch.shuffle_sync_bfly(
                                 total, offset=4 << offset
                             )
                         key = tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + j
-                        if lane < 4 and key < row_lengths[r]:
+                        if lane % self.row_lanes < 4 and key < row_length:
                             if cutlass.const_expr(scaled):
                                 scale = sScale[key - tile * KEYS]
                                 total = total * scale
@@ -512,7 +543,6 @@ def _check_query(
     assert q_values.is_contiguous()
     if q_scales is None:
         assert q_values.shape[2:] == (DIM,) and q_values.element_size() == 1
-        assert heads % 16 == 0 and heads <= MAX_HEADS
     else:
         assert q_values.shape[2:] == (64,) and q_values.dtype == torch.uint8
         assert q_scales.shape == (rows, heads, 4) and q_scales.dtype == torch.uint8
@@ -531,12 +561,15 @@ def mqa_logits(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     max_len: int,
+    group: int = 1,
 ) -> torch.Tensor:
     """Ragged logits `[rows, max_len]` (FP32): row `m` scores keys
     `[row_starts[m], row_ends[m])` of `k_values [N, 64]` /
     `k_scales [N, 4]` (uint8, contiguous). With `q_scales` `None` the
     queries and keys are FP8 (`k_values [N, 128]`, `k_scales [N, 4]` bytes
-    of FP32 scales), the query scales in `weights`."""
+    of FP32 scales), the query scales in `weights`. Each `group` consecutive
+    rows (equal starts; the last group may be short) share a CTA and the keys
+    it decodes."""
     fp8 = q_scales is None
     rows, heads = _check_query(q_values, q_scales, weights)
     assert k_values.is_contiguous() and k_scales.is_contiguous()
@@ -550,7 +583,7 @@ def mqa_logits(
     splits = (max_len + KEYS * TILES_PER_CTA - 1) // (KEYS * TILES_PER_CTA)
     if rows == 0 or splits == 0:
         return out
-    _kernel(q_values.device.index, False, heads, 0, 1, fp8)(
+    _kernel(q_values.device.index, False, heads, 0, group, fp8)(
         Int64(q_values.data_ptr()),
         Int64(q_scales.data_ptr() if q_scales is not None else 0),
         _pointer(Float32, weights, 4),
@@ -609,7 +642,7 @@ def paged_mqa_logits(
     )[:, :max_len]
     if rows == 0 or max_len == 0:
         return out
-    assert rows % group == 0 and group * heads <= THREADS
+    assert rows % group == 0
     groups = rows // group
     if splits is None:
         tiles = (max_len + KEYS - 1) // KEYS
@@ -627,7 +660,7 @@ def paged_mqa_logits(
         Int64(block_table.data_ptr()),
         Int64(0),
         Int64(0),
-        Int32(groups),
+        Int32(rows),
         Int32(splits),
         Int32(out.stride(0)),
         Int32(block_table.stride(0)),
