@@ -1612,6 +1612,132 @@ def test_candidate_indexer_matches_dense(
             assert torch.equal((actual_topk >= 0).sum(1), row_lens.clamp(max=512))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not sparse_indexer.mqa_logits_use_sm80_kernels(),
+    reason="SM8x logits kernels",
+)
+@pytest.mark.parametrize(
+    "seq_lens,query_lens",
+    [
+        # The logits budget splits these rows into launches of 42.
+        pytest.param([6145], [100], id="one_prefill"),
+        pytest.param([529, 300, 700], [40, 60, 50], id="prefills_in_one_chunk"),
+        pytest.param([529, 8197, 700], [3, 3, 3], id="uniform_decode"),
+        pytest.param([529, 8197, 700], [3, 1, 2], id="mixed_decode"),
+        pytest.param([529, 8197, 700], [1, 1, 1], id="one_token_decode"),
+        pytest.param([529, 8197, 6145], [3, 3, 100], id="decode_and_prefill"),
+    ],
+)
+def test_sm80_indexer_selects_as_each_row_alone(
+    tmp_path, workspace_init, monkeypatch, seq_lens, query_lens
+):
+    """Rows of 4 heads that share a CTA select the keys they select alone,
+    whichever requests the step's rows belong to."""
+    from transformers import LlamaConfig
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
+
+    torch.manual_seed(43)
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    heads, topk, max_len = 4, 512, 16384
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=max_len,
+        index_n_heads=heads,
+        index_head_dim=128,
+        index_topk=topk,
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model_name=str(tmp_path),
+        max_model_len=max_len,
+        block_size=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=1024,
+    )
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=2
+    )
+    device = torch.device("cuda:0")
+    common = create_common_attn_metadata(BatchSpec(seq_lens, query_lens), 64, device)
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    cache, table = _build_paged_cache(lens, 64, 128, "fp8", 256)
+    # The shared helper builds SM100's packed UE8M0 scales; SM8x stores FP32.
+    scale_words = cache.flatten(1)[:, 64 * 128 :].view(torch.int32)
+    scale_words.view(torch.float32).copy_(torch.exp2((scale_words & 255).float() - 127))
+    common.block_table_tensor = table
+    row_lens = torch.cat(
+        [
+            torch.arange(end - n + 1, end + 1, dtype=torch.int32, device=device)
+            for end, n in zip(seq_lens, query_lens)
+        ]
+    )
+    rows = row_lens.numel()
+    q = (torch.randn(rows, heads, 128, device=device) * 16).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, heads, device=device) / 16
+    out = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    with set_current_vllm_config(config):
+        k_cache = DeepseekV4IndexerCache(
+            132, torch.uint8, INDEXER_LAYER, config.cache_config
+        )
+        k_cache.bind_kv_cache(cache.transpose(1, 2))
+        indexer = sparse_indexer.SparseAttnIndexer(
+            k_cache, 128, "ue8m0", topk, 128, max_len, max_len, out, True
+        )
+        builder = k_cache.get_attn_backend().get_builder_cls()(
+            k_cache.get_kv_cache_config(config).spec,
+            [INDEXER_LAYER],
+            config,
+            device,
+            block_table_width=table.shape[1],
+        )
+        context = ForwardContext(
+            no_compile_layers=config.compilation_config.static_forward_context,
+            attn_metadata={INDEXER_LAYER: builder.build(0, common)},
+            slot_mapping={},
+        )
+        with override_forward_context(context):
+            indexer.forward_cuda(
+                torch.empty((rows, 128), device=device), q, None, weights
+            )
+
+    # One row per CTA, its queries padded to the 16 heads of a tensor core.
+    padded_q = torch.zeros(rows, 16, 128, dtype=torch.uint8, device=device)
+    padded_q[:, :heads] = q.view(torch.uint8)
+    request = torch.repeat_interleave(torch.tensor(query_lens, device=device))
+    alone = mqa_logits.paged_mqa_logits(
+        padded_q.view(q.dtype),
+        None,
+        cache.squeeze(2),
+        torch.nn.functional.pad(weights, (0, 16 - heads)),
+        row_lens,
+        table[request],
+        1,
+        max(seq_lens),
+    )
+    for row, length in enumerate(row_lens.tolist()):
+        k = min(length, topk)
+        picked = out[row, :k].long()
+        scores = alone[row, :length]
+        assert picked.unique().numel() == k
+        assert torch.equal(
+            scores[picked].sort(descending=True).values, scores.topk(k).values
+        )
+        assert (out[row, k:] == -1).all()
+
+
 @pytest.mark.parametrize("kv_dtype", ["mxfp4", "fp8"])
 @pytest.mark.parametrize("next_n", [1, 2])
 @pytest.mark.parametrize("capture", [False, True])

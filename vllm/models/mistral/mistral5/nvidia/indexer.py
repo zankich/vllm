@@ -86,9 +86,9 @@ def _max_prefill_buffer_size(
 
 def _padded_indexer_num_heads(num_heads: int) -> int:
     """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts,
-    or on SM8x to the SM80 logits kernel's multiple of 16."""
+    or on SM8x to the SM80 logits kernel's 4 or multiple of 16."""
     if mqa_logits_use_sm80_kernels():
-        return cdiv(num_heads, 16) * 16
+        return 4 if num_heads <= 4 else cdiv(num_heads, 16) * 16
     if not is_deep_gemm_supported():
         return num_heads
     return next(
