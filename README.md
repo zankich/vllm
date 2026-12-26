@@ -82,6 +82,7 @@ Apply to every model this fork serves.
 | `platforms: custom all-reduce over PCIe P2P and single-node EP groups` | `NvmlCudaPlatform.is_p2p_fully_connected` accepts NVLink or PCIe P2P read and write on every pair, and only custom all-reduce consults it, so PCIe-only boxes whose every pair has working P2P keep the one-shot IPC path at world_size > 2. Readers of `CustomAllreduce.fully_connected`, including the `deepseek_v41` model, `mhc` and Ampere specialized-decode paths, see that P2P-scoped answer. `is_fully_connected` stays upstream's NVLink-only answer for its direct callers: the PP copy engine, symmetric-memory EPLB, the `muse_spark` `gemm_rs` peer path and the `deepseek_v41` engram peer paths. The vendored NVML P2P caps READ constant carried a trailing comma that made it a tuple, which the P2P probe's first ctypes query would reject. It is now an int. Mutually exclusive with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments` (workers die in `custom_all_reduce.cuh`). The commit also admitted expert-parallel groups, which `platforms: keep expert-parallel groups off custom all-reduce` takes back: no code reduces over that group, and admitting it cost GPU memory and broke elastic EP and Ray data parallel at startup | fork-local | carried, GPU check pending |
 | `model loader: re-offload a UVA parameter whose .data was rebound` | `replace_parameter` keeps the Parameter object and rebinds `.data` when a repacked tensor does not fit the old storage, so the UVA-offloaded marker survives on a parameter whose data is now a fresh device tensor. The loading context read the surviving marker as still offloaded and skipped the re-offload, leaving repacked expert weights resident in device memory. It now records each offloaded parameter's `data_ptr` before the yield and re-offloads when the marker is lost or the pointer moved | fork-local | carried, GPU check pending |
 | `spec decode: carry the target's allocator settings onto the draft model config` | drafters build their config with the draft `ModelConfig` swapped in, which reruns validation against it. The draft never inherited `enable_cumem_allocator` or `enable_sleep_mode`, so with a KV connector and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` the connector guard saw the cumem allocator as off and rejected the drafter's config at engine init, although the target had it on. Both settings are process-wide, so the draft `ModelConfig` now takes them from the target where it is constructed | fork-local | carried |
+| `[Spec Decode] Allow draft_lm_head_quantization with an fp32 target head (#75378)` | `draft_lm_head_quantization` in `--speculative-config` was refused for a checkpoint that asks for fp32 logits, Mistral 5 among them. The drafter's quantized copy of the shared head now computes in its own dtype and casts to the head's | upstream [#75378](https://github.com/vllm-project/vllm/pull/75378), merged after this branch's base, picked unchanged | new, dropped with the next base |
 
 ## Qwen3.8 patches
 
@@ -109,10 +110,11 @@ scales and the calibration tooling.
 
 ## Mistral 5 patches
 
-Upstream serves Mistral 5 on SM90 and up. These eleven commits run it on
+Upstream serves Mistral 5 on SM90 and up. These fourteen commits run it on
 SM8x, keep the prefix cache of `/v1/messages` clients that send a system
-message with every turn, make the thinking budget work and opt the model
-in to upstream's rank-local sampling under tensor parallelism.
+message with every turn, make the thinking budget work, opt the model in
+to upstream's rank-local sampling under tensor parallelism and shorten the
+MTP drafter's share of a prefill.
 
 | commits | what they do | origin | status |
 | --- | --- | --- | --- |
@@ -120,6 +122,7 @@ in to upstream's rank-local sampling under tensor parallelism.
 | `[Frontend] Keep inline system turns that close themselves in /v1/messages`, `[Frontend] Render a Mistral system message after a turn as a user turn` | a system message in the middle of a conversation was merged into the leading system prompt, so every per-turn reminder changed the prompt prefix and missed the prefix cache. It now stays in place for Mistral tokenizers that render it as its own block. `mistral_common` rejects a system message right after an assistant or tool message, so that one renders as a user turn at its position | fork-local | carried |
 | `[Bugfix] Match Mistral reasoning markers by special token ID`, `[Test] Pin the Mistral reasoning config test to one tokenizer` | the Mistral tokenizer encodes `[THINK]` and `[/THINK]` as literal text, so the reasoning config held token IDs that never appear in a request and `thinking_token_budget` had no effect. The markers now map to their special token IDs | fork-local, upstream has [#76178](https://github.com/vllm-project/vllm/pull/76178), [#75145](https://github.com/vllm-project/vllm/pull/75145) and [#64372](https://github.com/vllm-project/vllm/pull/64372) open for the same bug | carried, dropped once upstream takes one |
 | `mistral5: opt in to draft local argmax and batch-sharded sampling`, `mistral5: make the shard test tell a shard from gathered logits` | under tensor parallelism every draft and target step gathered logits over the full vocabulary from all ranks, because the Mistral 5 classes implemented neither of upstream's opt-in hooks. The MTP drafter now implements `get_top_tokens`, so `use_local_argmax_reduction` in `--speculative-config` exchanges one value and index pair per rank and row for a greedy draft. The text model implements `compute_logits_local` and the Pixtral wrapper forwards it, so with `--enable-batch-sharded-sampling` each rank samples its own slice of the batch. Both stay off unless configured | fork-local | new |
+| `mistral5: finish only the sampled rows of a draft prefill`, `mistral5: finish a draft prefill at the speculator's rows alone`, `mistral5: compare the draft prefill rows exactly in the test` | the MTP drafter ran its output projection and its FFN over every row of a prefill chunk, although the speculator samples a draft prefill at each request's last token only. The last draft layer still runs its indexer and attention over every row, so the KV cache is complete, and now finishes only the rows that upstream's `set_prefill_rows` hook names. It applies to passes of at least twice `--max-num-seqs` rows and stays off under prefill context parallelism, data parallelism and torch.compile | fork-local | new |
 
 ## Gemma-4 patches
 
@@ -148,7 +151,7 @@ Where this branch deliberately behaves or is built differently from
 - A load whose key vanished reaches the scheduler through upstream's own failed-receive path ([#74963](https://github.com/vllm-project/vllm/pull/74963)). The fork only names the request.
 - The layers of each pipeline stage and the scheduler's and workers' cache configs come from upstream's `plan_kv_cache`. The fork adds the whole model's layer specs to a group, which the HiSparse host pool sizing reads. HiSparse with pipeline parallelism and `auto_total_host_mem_gib` is refused.
 - The registration lock lives in `vllm/v1/kv_offload/cpu/endpoints/local.py`, where upstream moved host registration.
-- The Mistral 5 patches no longer edit `sparse_mqa.py`, because upstream removed the capability gate they lowered.
+- The Mistral 5 patches no longer lower a capability gate in `sparse_mqa.py`, because upstream removed it.
 - The image reports `0.36.0z-nightly-rc<n>` for `vllm.__version__` and `vllm-rs --version`. `__version_tuple__`, the commit ID and pip's metadata stay those of the nightly.
 - Three Mistral fixes come from upstream instead of the fork: the Mistral 5 MTP shortcut ([#75718](https://github.com/vllm-project/vllm/pull/75718)), vision encoder data parallelism ([#71968](https://github.com/vllm-project/vllm/pull/71968)) and `tool_calls` handling ([#75904](https://github.com/vllm-project/vllm/pull/75904)).
 - Expert-parallel groups do not use custom all-reduce, as upstream.
