@@ -1387,7 +1387,17 @@ def sparse_attn_indexer(
             # One context length per row: (B, next_n) under native spec
             # decode, else one row per request.
             assert seq_lens.numel() == num_padded_tokens
-            logits = _sm80_mqa_logits().paged_mqa_logits(
+            kernels = _sm80_mqa_logits()
+            # In a uniform step, one request's rows share their keys: score them
+            # together.
+            group = decode_metadata.write_max_decode_len
+            if not (
+                decode_metadata.decode_is_uniform
+                and num_padded_tokens == attn_metadata_narrowed.num_decodes * group
+                and group * padded_q_quant_cast.shape[2] <= kernels.THREADS
+            ):
+                group = 1
+            logits = kernels.paged_mqa_logits(
                 padded_q_quant_cast.reshape(
                     num_padded_tokens, *padded_q_quant_cast.shape[2:]
                 ),
@@ -1398,6 +1408,7 @@ def sparse_attn_indexer(
                 decode_metadata.block_table,
                 next_n,
                 decode_width,
+                group=group,
             )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
