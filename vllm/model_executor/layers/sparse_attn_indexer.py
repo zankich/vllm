@@ -1099,7 +1099,14 @@ def sparse_attn_indexer(
                         row_ends = cu_seqlen_ke[rows]
                     elif sm80_logits:
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                        logits = _sm80_mqa_logits().mqa_logits(
+                        kernels = _sm80_mqa_logits()
+                        # One request's rows share their keys: score them together.
+                        group = (
+                            kernels.MAX_HEADS // q_slice.shape[1]
+                            if chunk.num_reqs == 1
+                            else 1
+                        )
+                        logits = kernels.mqa_logits(
                             q_slice[rows].contiguous(),
                             None,
                             k_quant,
@@ -1108,6 +1115,7 @@ def sparse_attn_indexer(
                             cu_seqlen_ks[rows],
                             cu_seqlen_ke[rows],
                             chunk.max_seqlen_k,
+                            group,
                         )
                     else:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
