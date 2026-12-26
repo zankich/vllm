@@ -455,6 +455,39 @@ def test_ragged_logits_fp8(heads, group):
     _assert_rows_close(got, want, ends - starts, 1e-4)
 
 
+def test_ragged_logits_write_only_their_rows(monkeypatch):
+    """A launch writes nothing past a row's length or past its last row, here
+    with memory behind the inputs and the output for the rows that its last
+    group of 16 lacks."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
+
+    torch.manual_seed(0)
+    rows, group, keys = 37, 16, 900
+    q = torch.randn(48, 4, 128, device=DEVICE).to(torch.float8_e4m3fn)
+    k_values = torch.randn(keys, 128, device=DEVICE).to(torch.float8_e4m3fn)
+    k_scales = torch.ones(keys, device=DEVICE).view(torch.uint8).view(keys, 4)
+    weights = torch.randn(48, 4, device=DEVICE)
+    starts = torch.zeros(48, device=DEVICE, dtype=torch.int32)
+    ends = torch.randint(1, keys, (48,), device=DEVICE, dtype=torch.int32)
+    memory = torch.full((48, keys), torch.nan, device=DEVICE)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", lambda shape, **_: memory[: shape[0], : shape[1]])
+        mqa_logits.mqa_logits(
+            q[:rows],
+            None,
+            k_values,
+            k_scales,
+            weights[:rows],
+            starts[:rows],
+            ends[:rows],
+            keys,
+            group,
+        )
+    want = torch.arange(keys, device=DEVICE) < ends[:, None]
+    want[rows:] = False
+    assert torch.equal(~memory.isnan(), want)
+
+
 @pytest.mark.parametrize(
     "heads,next_n,group", [(16, 1, 1), (32, 1, 1), (16, 2, 1), (4, 1, 1), (4, 3, 3)]
 )
