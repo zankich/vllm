@@ -8,10 +8,14 @@ the schedule metadata was sized for the matching slot count.
 """
 
 import pytest
+import torch
 
+from vllm.config import DeviceConfig, SpeculativeConfig, VllmConfig
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _paged_mqa_logits_schedule_slots
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import indexer
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 NUM_SMS = 114  # H100 PCIe
 
@@ -92,3 +96,26 @@ def test_multicast_is_sm90_only(monkeypatch, family):
     _set_arch(monkeypatch, family)
     for next_n in (1, 2, 3, 4):
         assert _paged_mqa_logits_schedule_slots(NUM_SMS, next_n) == NUM_SMS
+
+
+@pytest.mark.parametrize(
+    "family,expected",
+    [
+        # Rows are grouped by request, which a graph bakes in at capture.
+        (8, AttentionCGSupport.UNIFORM_BATCH),
+        # Flattened: every row is a request of its own.
+        (9, AttentionCGSupport.ALWAYS),
+        (10, AttentionCGSupport.ALWAYS),
+    ],
+)
+def test_cudagraph_support_with_two_draft_tokens(monkeypatch, family, expected):
+    _set_arch(monkeypatch, family)
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        speculative_config=SpeculativeConfig(method="ngram", num_speculative_tokens=2),
+    )
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.uint8
+    )
+    builder = indexer.DeepseekV32IndexerMetadataBuilder
+    assert builder.get_cudagraph_support(config, spec) == expected

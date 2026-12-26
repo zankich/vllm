@@ -1033,7 +1033,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         vllm_config: VllmConfig,
         kv_cache_spec: KVCacheSpec,
     ) -> AttentionCGSupport:
-        if _supports_varlen_paged_mqa_logits() or _use_flattening(vllm_config):
+        # The SM8x kernels score a request's rows together, a layout that a graph
+        # fixes at capture.
+        if _supports_varlen_paged_mqa_logits() or (
+            _use_flattening(vllm_config) and not mqa_logits_use_sm80_kernels()
+        ):
             return AttentionCGSupport.ALWAYS
         return AttentionCGSupport.UNIFORM_BATCH
 
