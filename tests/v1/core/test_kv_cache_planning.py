@@ -2939,6 +2939,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     model_config = ModelConfig(max_model_len=spec.block_size * 16)
     model_config.original_max_model_len = -1
     vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.gpu_memory_utilization = 0.9
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = _single_stage_config(vllm_config, groups, 32)
