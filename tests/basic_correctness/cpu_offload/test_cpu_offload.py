@@ -2,18 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from operator import attrgetter
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
 
 import vllm.envs as envs
+from vllm.model_executor.models.utils import make_layers
 from vllm.model_executor.offloader import (
     PrefetchOffloader,
     UVAOffloader,
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
@@ -63,6 +66,30 @@ def test_uva_offloader_skips_meta_weights():
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+
+
+def test_make_layers_offloads_selected_layers(monkeypatch):
+    """`cpu_offload_params` can name decoder layers by their global index."""
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=1, world_size=2),
+    )
+    original_offloader = get_offloader()
+    set_offloader(UVAOffloader(1 << 30, cpu_offload_params={"layers.3.mlp"}))
+    try:
+        start, end, layers = make_layers(
+            4,
+            lambda prefix: nn.ModuleDict(
+                {"mlp": nn.Linear(8, 8), "attn": nn.Linear(8, 8)}
+            ).to(current_platform.device_type),
+            prefix="model.layers",
+        )
+    finally:
+        set_offloader(original_offloader)
+
+    assert (start, end) == (2, 4)
+    offloaded = {n for n, p in layers.named_parameters() if _is_offloaded(p)}
+    assert offloaded == {"3.mlp.weight", "3.mlp.bias"}
 
 
 @pytest.mark.parametrize(

@@ -1089,10 +1089,11 @@ def make_layers(
         num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
     )
 
+    layer_names = [f"{prefix}.{idx}" for idx in range(start_layer, end_layer)]
     modules = torch.nn.ModuleList(
         [PPMissingLayer() for _ in range(start_layer)]
         + get_offloader().wrap_modules(
-            layer_fn(prefix=f"{prefix}.{idx}") for idx in range(start_layer, end_layer)
+            (layer_fn(prefix=name) for name in layer_names), prefix=layer_names
         )
         + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
     )
