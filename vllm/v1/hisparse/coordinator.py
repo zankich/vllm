@@ -729,6 +729,10 @@ class HiSparseCoordinator:
             self._plan_page_transfers(
                 request_id, pages, budget=len(pages), is_restore=True
             )
+            # Admission counted the revived copies as free, and the request may
+            # still wait for blocks for the rest of its prompt.
+            if self._can_read_from_host(request_id):
+                self._release_host_synced_pages(request_id, state)
         self._publish_if_host_synced(request_id)
 
     def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
