@@ -20,7 +20,11 @@ import torch.nn as nn
 # Import prefetch_ops to register custom ops at module load time
 import vllm.model_executor.offloader.prefetch_ops  # noqa: F401
 from vllm.logger import init_logger
-from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.model_executor.offloader.base import (
+    BaseOffloader,
+    param_prefixes,
+    should_pin_memory,
+)
 from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
@@ -179,20 +183,19 @@ class PrefetchOffloader(BaseOffloader):
     def wrap_modules(
         self,
         modules_generator: Generator[nn.Module, None, None],
-        prefix: str = "",
+        prefix: str | list[str] = "",
     ) -> list[nn.Module]:
         """Wrap modules with prefetch offloading logic."""
         assert len(self.module_offloaders) == 0, (
             "wrap_modules should only be called once"
         )
 
-        if prefix:
-            prefix = f"{prefix}."
-
         all_modules = []
         offload_modules = []
 
-        for module_index, module in enumerate(modules_generator):
+        for module_index, (module, param_prefix) in enumerate(
+            zip(modules_generator, param_prefixes(prefix))
+        ):
             all_modules.append(module)
 
             # Select layers to offload based on group pattern
@@ -203,7 +206,8 @@ class PrefetchOffloader(BaseOffloader):
                         name
                         for name, _ in module.named_parameters()
                         if any(
-                            f".{p}." in f".{prefix}{name}." for p in self.offload_params
+                            f".{p}." in f".{param_prefix}{name}."
+                            for p in self.offload_params
                         )
                     ]
                 else:

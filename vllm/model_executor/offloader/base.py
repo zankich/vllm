@@ -5,7 +5,8 @@
 """Base classes for model parameter offloading."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
+from itertools import repeat
 from typing import TYPE_CHECKING
 
 import torch.nn as nn
@@ -18,6 +19,12 @@ if TYPE_CHECKING:
     from vllm.config import OffloadConfig
 
 logger = init_logger(__name__)
+
+
+def param_prefixes(prefix: str | list[str]) -> Iterable[str]:
+    """The parameter name prefix of each module passed to `wrap_modules`."""
+    prefixes = repeat(prefix) if isinstance(prefix, str) else prefix
+    return (f"{p}." if p else "" for p in prefixes)
 
 
 def should_pin_memory() -> bool:
@@ -64,7 +71,7 @@ class BaseOffloader(ABC):
     def wrap_modules(
         self,
         modules_generator: Generator[nn.Module, None, None],
-        prefix: str = "",
+        prefix: str | list[str] = "",
     ) -> list[nn.Module]:
         """Wrap modules with offloading logic.
 
@@ -73,7 +80,8 @@ class BaseOffloader(ABC):
             prefix: Name prefix prepended to parameter names before matching
                 them against the offloading parameter set. Used when the
                 modules are not the full model, so that name segments stay
-                fully qualified (e.g. `visual` for a tower module).
+                fully qualified (e.g. `visual` for a tower module). A list
+                gives each module its own prefix (e.g. `model.layers.3`).
 
         Returns:
             List of modules, potentially with offloading hooks installed.
@@ -114,7 +122,7 @@ class NoopOffloader(BaseOffloader):
     def wrap_modules(
         self,
         modules_generator: Generator[nn.Module, None, None],
-        prefix: str = "",
+        prefix: str | list[str] = "",
     ) -> list[nn.Module]:
         """Return modules unchanged."""
         return list(modules_generator)

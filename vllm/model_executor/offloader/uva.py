@@ -11,7 +11,11 @@ from torch.func import functional_call
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.model_executor.offloader.base import (
+    BaseOffloader,
+    param_prefixes,
+    should_pin_memory,
+)
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import format_gib
@@ -56,13 +60,12 @@ class UVAOffloader(BaseOffloader):
     def wrap_modules(
         self,
         modules_generator: Generator[nn.Module, None, None],
-        prefix: str = "",
+        prefix: str | list[str] = "",
     ) -> list[nn.Module]:
         """Wrap modules with UVA offloading."""
-        if prefix:
-            prefix = f"{prefix}."
         modules = [
-            self._maybe_offload_to_cpu(module, prefix) for module in modules_generator
+            self._maybe_offload_to_cpu(module, param_prefix)
+            for module, param_prefix in zip(modules_generator, param_prefixes(prefix))
         ]
         if self.cpu_offload_bytes > 0:
             logger.info(
