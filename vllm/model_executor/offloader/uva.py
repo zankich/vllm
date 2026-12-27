@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """UVA-based CPU offloading using Unified Virtual Addressing."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import nullcontext
 
 import torch
@@ -82,6 +82,42 @@ class UVAOffloader(BaseOffloader):
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
 
+    def build_embedding(self, build: Callable[[], nn.Module], name: str) -> nn.Module:
+        device = torch.get_default_device()
+        if not (
+            self.uva_offloading
+            and self.cpu_offload_params
+            and self.targets(name)
+            and device.type not in ("cpu", "meta")
+        ):
+            return build()
+        # A table allocated on the device first would leave a hole of its size
+        # in the weights pool until all models are loaded.
+        with torch.device("cpu"):
+            module = build()
+        params = list(module.parameters())
+        size = sum(p.nbytes for p in params)
+        if self.cpu_offload_bytes + size > self.cpu_offload_max_bytes:
+            return module.to(device)
+        for p in params:
+            self._offload_param(p)
+        logger.info("Offloaded %s to CPU memory (%s)", name, format_gib(size))
+        return module
+
+    def _offload_param(self, p: nn.Parameter) -> None:
+        """Move one parameter to CPU memory, behind a device view under UVA."""
+        cpu_data = p.data.to(device="cpu")
+        if self.pin_memory:
+            cpu_data = cpu_data.pin_memory()
+
+        if not self.uva_offloading:
+            p.data = cpu_data
+        else:
+            p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
+            p._vllm_is_uva_offloaded = True
+
+        self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
+
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
         if (params := next(module.parameters(), None)) is None:
@@ -121,17 +157,7 @@ class UVAOffloader(BaseOffloader):
                 )
                 continue
 
-            cpu_data = p.data.to(device="cpu")
-            if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
-
-            if not self.uva_offloading:
-                p.data = cpu_data
-            else:
-                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
-                p._vllm_is_uva_offloaded = True
-
-            self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
+            self._offload_param(p)
             offloaded_parameters = True
 
         if offloaded_parameters and not self.uva_offloading:

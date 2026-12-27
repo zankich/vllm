@@ -1027,6 +1027,8 @@ def build_target_embed_for_drafter(
 
     Runs before weight loading, so the model's `load_weights` fills it.
     """
+    from vllm.model_executor.offloader import get_offloader
+
     if not spec_decode_needs_target_embed(vllm_config):
         return
     language_model = (
@@ -1039,15 +1041,17 @@ def build_target_embed_for_drafter(
     path = next(name for name, module in model.named_modules() if module is missing)
     parent, _, name = path.rpartition(".")
     model_config = vllm_config.model_config
-    model.get_submodule(parent).register_module(
-        name,
-        VocabParallelEmbedding(
+    embed_prefix = maybe_prefix(prefix, path)
+    embed = get_offloader().build_embedding(
+        lambda: VocabParallelEmbedding(
             model_config.get_vocab_size(),
             model_config.get_hidden_size(),
             quant_config=vllm_config.quant_config,
-            prefix=maybe_prefix(prefix, path),
+            prefix=embed_prefix,
         ),
+        embed_prefix,
     )
+    model.get_submodule(parent).register_module(name, embed)
 
 
 def make_layers(
