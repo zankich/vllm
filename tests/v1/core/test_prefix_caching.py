@@ -941,6 +941,46 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     assert num_computed == num_tokens - HISPARSE_BLOCK_SIZE
 
 
+def test_hisparse_import_releases_revived_prefix_pages():
+    """An import on top of a local hit must not pin the hit's GPU copies.
+
+    Its admission counted them as free. If the rest of its prompt then no longer
+    fits, the request waits forever on the pages it holds itself.
+    """
+    manager = make_hisparse_kv_cache_manager(
+        64, 64, max_model_len=1024, enable_caching=True
+    )
+    tokens = list(range(12 * HISPARSE_BLOCK_SIZE))
+    num_local = 4 * HISPARSE_BLOCK_SIZE
+    prefix = make_request("prefix", tokens[:num_local], HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, prefix, num_local) is not None
+    _publish_hisparse_pages(manager)
+    manager.free(prefix)
+
+    request = make_request("import", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(request)
+    assert num_computed == num_local
+    assert (
+        manager.allocate_slots(
+            request,
+            0,
+            num_new_computed_tokens=num_computed,
+            new_computed_blocks=computed,
+            num_external_computed_tokens=HISPARSE_BLOCK_SIZE,
+            delay_cache_blocks=True,
+            full_sequence_must_fit=True,
+        )
+        is not None
+    )
+    coordinator = get_hisparse_coordinator(manager)
+    coordinator.finish_host_import(request.request_id, failed=False)
+
+    state = coordinator.request_states[request.request_id]
+    # Page 3 is in the active tail, which always stays on the device.
+    assert state.released_pages == {0, 1, 2}
+    assert state.pinned_host_synced_pages == {3}
+
+
 def test_hisparse_aborted_promotion_keeps_pages_until_restored():
     """An abort cannot recycle GPU pages a queued promotion still writes."""
     manager = make_hisparse_kv_cache_manager(256, 16)
@@ -2349,6 +2389,46 @@ def test_hisparse_external_import_uses_hard_gpu_footprint():
     assert not device_blocks[-1].is_null
     assert len(hot) == 2
     assert manager.block_pool.get_num_free_blocks() == 0
+
+
+def test_hisparse_partial_import_admission_is_capped_like_a_cold_prefill():
+    """A request that imports only its first pages must fit wherever the same
+    request fits cold.
+
+    The rest of its prompt also moves to host as it is prefilled. Counting all of
+    it against the device pool leaves the request waiting forever once the
+    remainder is larger than the pool.
+    """
+    window_pages = 2
+    num_pages = 8
+    # Indexer pages, the in-flight device window and the hot buffer.
+    manager = make_hisparse_kv_cache_manager(
+        1 + num_pages + window_pages + 2,
+        num_pages + 1,
+        transfer_device_cache=True,
+        max_in_flight_tokens=window_pages * HISPARSE_BLOCK_SIZE,
+    )
+    tokens = list(range(num_pages * HISPARSE_BLOCK_SIZE))
+    window_tokens = window_pages * HISPARSE_BLOCK_SIZE
+
+    cold = make_request("cold", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert (
+        manager.allocate_slots(cold, window_tokens, full_sequence_must_fit=True)
+        is not None
+    )
+    manager.free(cold)
+
+    partial = make_request("partial-import", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert (
+        manager.allocate_slots(
+            partial,
+            0,
+            num_external_computed_tokens=HISPARSE_BLOCK_SIZE,
+            delay_cache_blocks=True,
+            full_sequence_must_fit=True,
+        )
+        is not None
+    )
 
 
 def test_hisparse_external_import_survives_capacity_retry():
