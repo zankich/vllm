@@ -68,6 +68,28 @@ def test_uva_offloader_skips_meta_weights():
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
 
 
+@pytest.mark.parametrize("fits", [False, True])
+def test_uva_offloader_builds_embedding_in_cpu_memory(fits):
+    """A selected table never takes device memory on its way to the CPU."""
+    offloader = UVAOffloader(
+        cpu_offload_max_bytes=1 << 30 if fits else 1,
+        cpu_offload_params={"embed_tokens"},
+    )
+    built_on = []
+
+    def build():
+        embed = nn.Embedding(8, 8)
+        built_on.append(embed.weight.device.type)
+        return embed
+
+    with torch.device(current_platform.device_type):
+        embed = offloader.build_embedding(build, "model.embed_tokens")
+
+    assert built_on == ["cpu"]
+    assert _is_offloaded(embed.weight) == fits
+    assert embed.weight.device.type == current_platform.device_type
+
+
 def test_make_layers_offloads_selected_layers(monkeypatch):
     """`cpu_offload_params` can name decoder layers by their global index."""
     monkeypatch.setattr(

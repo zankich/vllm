@@ -5,7 +5,7 @@
 """Base classes for model parameter offloading."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from itertools import repeat
 from typing import TYPE_CHECKING
 
@@ -88,6 +88,11 @@ class BaseOffloader(ABC):
 
         """
         pass
+
+    def build_embedding(self, build: Callable[[], nn.Module], name: str) -> nn.Module:
+        """Build the embedding table `name`, offloaded if the backend can place
+        it in CPU memory without allocating it on the device first."""
+        return build()
 
     def post_init(self):
         """Called after model construction completes.
