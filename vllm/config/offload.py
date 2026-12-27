@@ -40,6 +40,7 @@ class UVAOffloadConfig:
         - For parameter name "mlp.experts.w2_weight":
             - "experts" or "experts.w2_weight" will match.
             - "expert" or "w2" will NOT match (must be exact segments).
+        - "layers.3.mlp.experts" will match the experts of layer 3.
     This allows distinguishing parameters like "w2_weight" and "w2_weight_scale".
     """
 
