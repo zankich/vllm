@@ -4505,9 +4505,9 @@ def test_cpu_committed_chunk_survives_eviction_before_load():
 
 @pytest.mark.parametrize("fatal", [False, True])
 def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
-    """A plan whose pending key never lands, because its store failed or was
-    quarantined, stops waiting: the next schedule end releases its readable
-    key, and the same set no longer commits."""
+    """A live plan keeps its readable key pinned while its pending key is in
+    flight. Once that store fails or is quarantined the same set no longer
+    commits, and the refused commit releases the readable key."""
     manager = make_cpu_manager(num_chunks=4)
     readable, pending = to_keys([95, 96])
     writer = _new_request(manager, "writer")
@@ -4517,7 +4517,7 @@ def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
     )
     ctx = _new_request(manager, "req-a")
     assert manager.commit_hits([readable, pending], [16, 32], ctx) is not None
-    _end_schedule(manager)
+    _end_schedule(manager, ctx.req_id)
     assert _ref_cnt(manager, readable) == 1
 
     failed = CompletedTransfer(
@@ -4529,9 +4529,9 @@ def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
         fatal=fatal,
     )
     manager.on_step_end(StepEndContext([failed]))
-    _end_schedule(manager)
+    _end_schedule(manager, ctx.req_id)
 
-    assert _ref_cnt(manager, readable) == 0
+    assert _ref_cnt(manager, readable) == 1
     assert manager.commit_hits([readable, pending], [16, 32], ctx) is None
     assert _ref_cnt(manager, readable) == 0
 
