@@ -156,7 +156,8 @@ diff an accurate, reproducible description of the fork.
 ## 3. Image publishing: tagging, pushing, and digest pinning
 
 - **Build under an rc tag locally, always.** A published tag must not be able to move because
-  someone ran a build.
+  someone ran a build. The rc tag stays local: the registry gets one tag per branch, the
+  version, and the image is stamped with that version.
 
 - **Push the branch first, then the tags, then the image**, in that order, and check the remote
   listing before and after each outward-facing change.

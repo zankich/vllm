@@ -21,10 +21,9 @@ git log fc6955592016..HEAD --stat       # full delta of the nightly
 Pre-built images: [zankich/vllm-openai on Docker Hub](https://hub.docker.com/r/zankich/vllm-openai/tags).
 Each `X.Y.Zz` tag is built from the matching `vX.Y.Zz` branch tip with
 the root `Dockerfile`. This branch publishes
-`zankich/vllm-openai:0.36.0z-nightly-rc<n>`, built with the same
-`Dockerfile` on the nightly base image, and the highest `rc` is the one
-to pull. `latest` is moved by hand and trails the release branches, so it
-does not point at an image of this branch.
+`zankich/vllm-openai:0.36.0z-nightly`, built with the same `Dockerfile`
+on the nightly base image. `latest` is moved by hand and trails the
+release branches, so it does not point at an image of this branch.
 
 ## Cross-model patches
 
