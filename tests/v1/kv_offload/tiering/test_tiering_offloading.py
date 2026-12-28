@@ -888,7 +888,7 @@ class TestTieringOffloadingManager:
 
         assert self.primary_tier._num_write_pending_chunks == 0
         for key in keys:
-            assert self.primary_tier.lookup(key, _CTX) is LookupResult.MISS
+            assert self.primary_tier.lookup([key], _CTX)[0] is LookupResult.MISS
 
     def test_promotion_failure_flags_request_while_live(self, manager_setup):
         """A promotion that fails while its request is still live marks the
@@ -3956,8 +3956,8 @@ class TestTieringOffloadingManager:
             [good, last]
         ]
         assert self.secondary_tier2.chunks.keys() == {good, last}
-        assert self.primary_tier.lookup(corrupt, _CTX) is LookupResult.MISS
-        assert self.manager.lookup(corrupt, _CTX) is (
+        assert self.primary_tier.lookup([corrupt], _CTX)[0] is LookupResult.MISS
+        assert self.manager.lookup([corrupt], _CTX)[0] is (
             LookupResult.HIT_PENDING if promoting else LookupResult.MISS
         )
 
@@ -3968,7 +3968,7 @@ class TestTieringOffloadingManager:
         self._assert_unreferenced([good, last])
         assert not self.manager.has_pending_work()
         if promoting:
-            assert self.manager.lookup(corrupt, waiter) is LookupResult.HIT
+            assert self.manager.lookup([corrupt], waiter)[0] is LookupResult.HIT
 
     def test_request_level_cascade_drops_a_corrupt_resident_key(
         self, manager_setup, monkeypatch
@@ -3987,7 +3987,7 @@ class TestTieringOffloadingManager:
         )
 
         assert self._cascaded_keys_for(ctx.req_id) == [{good, last}]
-        assert self.primary_tier.lookup(corrupt, ctx) is LookupResult.MISS
+        assert self.primary_tier.lookup([corrupt], ctx)[0] is LookupResult.MISS
 
     @pytest.mark.parametrize("request_level", [False, True])
     def test_cascade_claims_every_key_without_checksums(
@@ -4062,7 +4062,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         assert self._cascaded_keys_for(ctx.req_id) == [{good, last}]
-        assert self.primary_tier.lookup(corrupt, ctx) is LookupResult.MISS
+        assert self.primary_tier.lookup([corrupt], ctx)[0] is LookupResult.MISS
         assert ctx.req_id not in self.manager._req_state
         self._simulate_on_schedule_end()
         self._assert_unreferenced([good, last])
@@ -5060,7 +5060,7 @@ def test_promoted_chunk_completed_via_complete_write_is_recorded_and_hits():
     view[start : start + row_bytes] = b"\x07" * row_bytes
     primary.complete_write(out.keys_to_store, {}, _CTX)
     assert key in primary._integrity
-    assert primary.lookup(key, ReqContext(req_id="promoted")) is LookupResult.HIT
+    assert primary.lookup([key], ReqContext(req_id="promoted"))[0] is LookupResult.HIT
     stored = bytes(view[start : start + row_bytes])
     assert primary.verify_stored_slot(key, stored) is True
 
@@ -5087,7 +5087,7 @@ def test_hash_error_in_complete_write_fails_the_write(monkeypatch):
     assert primary._num_write_pending_chunks == 0
     assert primary.get_num_available_chunks() == 2
     for key in keys:
-        assert primary.lookup(key, _CTX) is LookupResult.MISS
+        assert primary.lookup([key], _CTX)[0] is LookupResult.MISS
 
 
 def test_tiering_manager_wires_cascade_cross_check(manager_lock):
@@ -5151,7 +5151,7 @@ def test_tiering_lookup_promotes_from_fs_across_restart(tmp_path, manager_lock):
     req = ReqContext(req_id="restart")
     manager.on_new_request(req)
     try:
-        first = manager.lookup(target, req)
+        first = manager.lookup([target], req)[0]
         assert first in (LookupResult.HIT_PENDING, LookupResult.RETRY), (
             f"fs-resident block must not answer MISS, got {first}"
         )
@@ -5162,7 +5162,7 @@ def test_tiering_lookup_promotes_from_fs_across_restart(tmp_path, manager_lock):
         deadline = time.monotonic() + 5.0
         result = first
         while time.monotonic() < deadline:
-            result = manager.lookup(target, req)
+            result = manager.lookup([target], req)[0]
             if result is LookupResult.HIT_PENDING:
                 # A lookup only discovers the copy; the commit promotes it.
                 assert manager.commit_hits([target], [0], req) is not None
