@@ -25,12 +25,14 @@ def _paged(blocks: int, block_size: int, record: int, pad: int) -> torch.Tensor:
     )
     return raw[:, : block_size * record].view(blocks, block_size, record)
 
+
 def _assert_rows_close(got, want, lens, rtol):
     for row in range(want.shape[0]):
         n = int(lens[row])
         if n:
             scale = want[row, :n].abs().max().clamp_min(1e-6)
             assert ((got[row, :n] - want[row, :n]).abs().max() / scale) < rtol
+
 
 def _fp8_index_key_cache(blocks: int, block_size: int):
     """A paged SM90 FP8 index key cache (each page's E4M3 keys, then their
@@ -44,12 +46,14 @@ def _fp8_index_key_cache(blocks: int, block_size: int):
     page[:, block_size * 128 :] = scales.view(torch.uint8)
     return cache, (values.float() * scales[..., None]).view(-1, 128)
 
+
 def _pad_heads(q: torch.Tensor, weights: torch.Tensor):
     """FP8 queries `[rows, heads, 128]` and their weights with zero heads
     appended up to a multiple of 16."""
     pad = -q.shape[1] % 16
     padded = torch.nn.functional.pad(q.view(torch.uint8), (0, 0, 0, pad))
     return padded.view(q.dtype), torch.nn.functional.pad(weights, (0, pad))
+
 
 # 37 rows leave the last group of 16 or 2 rows short.
 @pytest.mark.parametrize("heads,group", [(16, 1), (32, 1), (4, 1), (4, 16), (32, 2)])
@@ -91,6 +95,7 @@ def test_ragged_logits_fp8(heads, group):
         want[row, : ends[row] - starts[row]] = full[row, starts[row] : ends[row]]
     _assert_rows_close(got, want, ends - starts, 1e-4)
 
+
 def test_ragged_logits_write_only_their_rows(monkeypatch):
     """A launch writes nothing past a row's length or past its last row, here
     with memory behind the inputs and the output for the rows that its last
@@ -122,6 +127,7 @@ def test_ragged_logits_write_only_their_rows(monkeypatch):
     want = torch.arange(keys, device=DEVICE) < ends[:, None]
     want[rows:] = False
     assert torch.equal(~memory.isnan(), want)
+
 
 @pytest.mark.parametrize(
     "heads,next_n,group", [(16, 1, 1), (32, 1, 1), (16, 2, 1), (4, 1, 1), (4, 3, 3)]
