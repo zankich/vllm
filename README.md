@@ -154,23 +154,6 @@ Known issues:
 - The NVFP4 QSA cache boots only with `VLLM_QSA_KV_SCALES` unset.
 - Greedy output is not reproducible across boots, or within one boot, on the stacks above, so image comparisons use graded answers and logprob drift, not text equality.
 
-## Differences from the earlier branches
-
-Where this branch deliberately behaves or is built differently from
-`v0.35.0z` and `v0.35.0z-qwen4`:
-
-- SM80 and SM86 read the NVFP4 QSA cache through upstream's FlashInfer reader. The fork's Triton reader for them is gone.
-- The image ships flashinfer-python 0.7.7, NCCL 2.32.3 and cuBLAS 13.8.2.12, the versions of the nightly.
-- A restore that finds its chunks still being stored is deferred by upstream until every committed chunk is readable ([#71362](https://github.com/vllm-project/vllm/pull/71362)). The fork's own deferral is gone, and the restore ends with the same result.
-- On SM120, tensor parallelism over 2, 4 or 8 cards runs upstream's FlashInfer PCIe IPC all-reduce ahead of the fork's custom all-reduce. Set `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0` to turn it off. On SM8x upstream disables it, so the custom all-reduce over PCIe P2P is used there as before.
-- A load whose key vanished reaches the scheduler through upstream's own failed-receive path ([#74963](https://github.com/vllm-project/vllm/pull/74963)). The fork only names the request.
-- The layers of each pipeline stage and the scheduler's and workers' cache configs come from upstream's `plan_kv_cache`. The fork adds the whole model's layer specs to a group, which the HiSparse host pool sizing reads. HiSparse with pipeline parallelism and `auto_total_host_mem_gib` is refused.
-- The registration lock lives in `vllm/v1/kv_offload/cpu/endpoints/local.py`, where upstream moved host registration.
-- The Mistral 5 patches no longer lower a capability gate in `sparse_mqa.py`, because upstream removed it.
-- The image reports `0.36.0z-nightly-rc<n>` for `vllm.__version__` and `vllm-rs --version`. `__version_tuple__`, the commit ID and pip's metadata stay those of the nightly.
-- Three Mistral fixes come from upstream instead of the fork: the Mistral 5 MTP shortcut ([#75718](https://github.com/vllm-project/vllm/pull/75718)), vision encoder data parallelism ([#71968](https://github.com/vllm-project/vllm/pull/71968)) and `tool_calls` handling ([#75904](https://github.com/vllm-project/vllm/pull/75904)).
-- Expert-parallel groups do not use custom all-reduce, as upstream.
-
 ## Rebase policy
 
 Each upstream release: check which patches upstream has absorbed
