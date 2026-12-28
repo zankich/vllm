@@ -28,9 +28,9 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
-    get_bool_option,
     OffloadingRowGroup,
     OffloadingRowLayout,
+    get_bool_option,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
