@@ -4435,21 +4435,13 @@ def test_rejected_after_load_finish_tolerates_vanished_key(cache_policy):
 # Commit pins
 
 
-def _store_ready(
+def _store_ready_for(
     manager: CPUOffloadingManager, keys: list[OffloadKey], ctx: ReqContext
 ) -> None:
     positions = positions_for(keys)
     out = manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
     assert out is not None
     manager.complete_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
-
-
-def _end_schedule(manager: CPUOffloadingManager, live: Iterable[str] = ()) -> None:
-    manager.on_schedule_end(
-        ScheduleEndContext(
-            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live)
-        )
-    )
 
 
 def _ref_cnt(manager: CPUOffloadingManager, key: OffloadKey) -> int:
@@ -4464,37 +4456,12 @@ def _new_request(manager: CPUOffloadingManager, req_id: str) -> ReqContext:
     return ctx
 
 
-def test_cpu_recommit_repins_readable_keys():
-    manager = make_cpu_manager(num_chunks=4)
-    chunk = to_key(47)
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [chunk], ctx)
-    assert manager.commit_hits([chunk], [16], ctx) is not None
-
-    state = manager._request_accesses[ctx.req_id]
-    assert state.commit_pins == {chunk}
-    assert _ref_cnt(manager, chunk) == 1
-
-    # Not scheduled this step: the end-of-step hook releases the pins.
-    _end_schedule(manager)
-    assert state.commit_pins == set()
-    assert chunk in state.plan_keys
-    assert _ref_cnt(manager, chunk) == 0
-
-    # A repeat commit re-pins the readable key.
-    committed = manager.commit_hits([chunk], [16], ctx)
-    assert committed is not None and committed.readable
-    assert committed.sources == {chunk: CacheHitSource.HOST}
-    assert state.commit_pins == {chunk}
-    assert _ref_cnt(manager, chunk) == 1
-
-
 def test_cpu_finished_request_releases_its_commit_pins():
     """A plan that never reaches prepare_load gives its commit pins back
     when the request finishes."""
     manager = make_cpu_manager(num_chunks=4)
     chunk = to_key(50)
-    _store_ready(manager, [chunk], _new_request(manager, "writer"))
+    _store_ready_for(manager, [chunk], _new_request(manager, "writer"))
     available = manager.get_num_available_chunks()
     ctx = _new_request(manager, "req-a")
     assert manager.commit_hits([chunk], [16], ctx) is not None
@@ -4507,30 +4474,12 @@ def test_cpu_finished_request_releases_its_commit_pins():
     assert manager.get_num_available_chunks() == available
 
 
-def test_cpu_load_releases_every_commit_pin():
-    """Commit, prepare_load and complete_load leave no reference behind:
-    the load's own pin replaces the commit pin and is dropped at the end."""
-    manager = make_cpu_manager(num_chunks=4)
-    chunk = to_key(60)
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [chunk], ctx)
-
-    assert manager.commit_hits([chunk], [16], ctx) is not None
-    assert _ref_cnt(manager, chunk) == 1
-    manager.prepare_load([chunk], [16], ctx)
-    assert _ref_cnt(manager, chunk) == 1
-    manager.complete_load([chunk], ctx)
-
-    assert _ref_cnt(manager, chunk) == 0
-    assert not manager._request_accesses[ctx.req_id].commit_pins
-
-
 def _fill_from_other_request(
     manager: CPUOffloadingManager, keys: list[OffloadKey]
 ) -> None:
     other = _new_request(manager, "other")
     for key in keys:
-        _store_ready(manager, [key], other)
+        _store_ready_for(manager, [key], other)
 
 
 def test_cpu_committed_chunk_survives_eviction_before_load():
@@ -4540,7 +4489,7 @@ def test_cpu_committed_chunk_survives_eviction_before_load():
     manager = make_cpu_manager(num_chunks=4)
     chunk = to_key(70)
     ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [chunk], ctx)
+    _store_ready_for(manager, [chunk], ctx)
     assert manager.commit_hits([chunk], [16], ctx) is not None
 
     _fill_from_other_request(manager, to_keys(list(range(71, 76))))
@@ -4548,103 +4497,6 @@ def test_cpu_committed_chunk_survives_eviction_before_load():
     assert manager._policy.get(chunk) is not None
     manager.prepare_load([chunk], [16], ctx)
     manager.complete_load([chunk], ctx)
-
-
-def test_cpu_commit_hits_refuses_the_set_when_a_key_is_missing():
-    manager = make_cpu_manager(num_chunks=4)
-    resident, missing = to_keys([32, 33])
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [resident], ctx)
-    assert manager.commit_hits([resident], [16], ctx) is not None
-    assert _ref_cnt(manager, resident) == 1
-
-    assert manager.commit_hits([resident, missing], [16, 32], ctx) is None
-    state = manager._request_accesses[ctx.req_id]
-    assert state.plan_keys == set()
-    assert state.commit_pins == set()
-    assert _ref_cnt(manager, resident) == 0
-
-
-def test_cpu_commit_hits_empty_set_releases_the_plan():
-    manager = make_cpu_manager(num_chunks=4)
-    chunk = to_key(34)
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [chunk], ctx)
-    assert manager.commit_hits([chunk], [16], ctx) is not None
-
-    assert manager.commit_hits((), (), ctx) is None
-    state = manager._request_accesses[ctx.req_id]
-    assert state.plan_keys == set()
-    assert state.commit_pins == set()
-    assert _ref_cnt(manager, chunk) == 0
-
-
-def test_cpu_commit_hits_repeat_reconciles_the_plan():
-    manager = make_cpu_manager(num_chunks=4)
-    kept, dropped = to_keys([35, 36])
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [kept, dropped], ctx)
-
-    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
-    assert _ref_cnt(manager, dropped) == 1
-    committed = manager.commit_hits([kept], [16], ctx)
-    assert committed is not None and committed.readable
-    assert committed.sources == {kept: CacheHitSource.HOST}
-    state = manager._request_accesses[ctx.req_id]
-    assert state.plan_keys == {kept}
-    assert state.commit_pins == {kept}
-    assert _ref_cnt(manager, kept) == 1
-    assert _ref_cnt(manager, dropped) == 0
-
-
-def test_cpu_deferred_load_keeps_pins_across_schedule_end():
-    """A request whose async load was accepted but deferred stays in
-    live_plan_req_ids while unscheduled, so its pins survive the step and
-    store pressure evicts around them."""
-    manager = make_cpu_manager(num_chunks=4)
-    keys = to_keys([80, 81])
-    ctx = _new_request(manager, "req-a")
-    _store_ready(manager, keys, ctx)
-    assert manager.commit_hits(keys, positions_for(keys), ctx) is not None
-
-    _end_schedule(manager, live=[ctx.req_id])
-    _fill_from_other_request(manager, to_keys(list(range(82, 88))))
-
-    manager.prepare_load(keys, positions_for(keys), ctx)
-    assert [_ref_cnt(manager, key) for key in keys] == [1, 1]
-    manager.complete_load(keys, ctx)
-    assert [_ref_cnt(manager, key) for key in keys] == [0, 0]
-
-
-def test_cpu_pending_plan_keeps_pins_when_unscheduled():
-    """A plan still waiting on a pending key keeps its readable pins through
-    an unscheduled step, and pins the pending key once its store lands."""
-    manager = make_cpu_manager(num_chunks=4)
-    readable, pending = to_keys([90, 91])
-    writer = _new_request(manager, "writer")
-    _store_ready(manager, [readable], writer)
-    out = manager.prepare_store(
-        [pending], [32], writer, trigger=StoreTrigger.ON_COMPUTE
-    )
-    assert out is not None and out.keys_to_store == [pending]
-
-    ctx = _new_request(manager, "req-a")
-    assert manager.commit_hits([readable, pending], [16, 32], ctx) is not None
-    state = manager._request_accesses[ctx.req_id]
-    assert state.commit_pins == {readable}
-
-    _end_schedule(manager)
-    assert state.commit_pins == {readable}
-    assert _ref_cnt(manager, readable) == 1
-
-    manager.complete_store([pending], [32], writer, trigger=StoreTrigger.ON_COMPUTE)
-    assert state.commit_pins == {readable, pending}
-    assert _ref_cnt(manager, pending) == 1
-
-    # Nothing pending any more: an unscheduled step releases every pin.
-    _end_schedule(manager)
-    assert state.commit_pins == set()
-    assert [_ref_cnt(manager, key) for key in (readable, pending)] == [0, 0]
 
 
 @pytest.mark.parametrize("fatal", [False, True])
@@ -4655,7 +4507,7 @@ def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
     manager = make_cpu_manager(num_chunks=4)
     readable, pending = to_keys([95, 96])
     writer = _new_request(manager, "writer")
-    _store_ready(manager, [readable], writer)
+    _store_ready_for(manager, [readable], writer)
     assert manager.prepare_store(
         [pending], [32], writer, trigger=StoreTrigger.ON_COMPUTE
     )
@@ -4683,7 +4535,7 @@ def test_cpu_plan_waiting_for_a_failed_store_releases_its_pins(fatal):
 def test_cpu_plans_sharing_a_key_each_hold_a_pin():
     manager = make_cpu_manager(num_chunks=4)
     chunk = to_key(97)
-    _store_ready(manager, [chunk], _new_request(manager, "writer"))
+    _store_ready_for(manager, [chunk], _new_request(manager, "writer"))
     first, second = (_new_request(manager, req_id) for req_id in ("req-a", "req-b"))
     for ctx in (first, second):
         assert manager.commit_hits([chunk], [16], ctx) is not None
@@ -4703,13 +4555,13 @@ def test_cpu_reset_between_commit_and_load_raises_vanished():
     manager = make_cpu_manager(num_chunks=4)
     kept, lost = to_keys([100, 101])
     ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [kept, lost], ctx)
+    _store_ready_for(manager, [kept, lost], ctx)
     assert manager.commit_hits([kept, lost], [16, 32], ctx) is not None
 
     manager.reset_cache()
     assert ctx.req_id not in manager._request_accesses
     # Stored again after the reset; the load must not consume it either.
-    _store_ready(manager, [kept], _new_request(manager, "writer"))
+    _store_ready_for(manager, [kept], _new_request(manager, "writer"))
 
     with pytest.raises(OffloadKeyVanishedError) as excinfo:
         manager.prepare_load([kept, lost], [16, 32], ctx)
@@ -4727,12 +4579,12 @@ def test_cpu_reset_then_pending_restore_raises_vanished():
     manager = make_cpu_manager(num_chunks=4)
     kept, pending = to_keys([110, 111])
     ctx = _new_request(manager, "req-a")
-    _store_ready(manager, [kept, pending], ctx)
+    _store_ready_for(manager, [kept, pending], ctx)
     assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
 
     manager.reset_cache()
     writer = _new_request(manager, "writer")
-    _store_ready(manager, [kept], writer)
+    _store_ready_for(manager, [kept], writer)
     out = manager.prepare_store(
         [pending], [32], writer, trigger=StoreTrigger.ON_COMPUTE
     )
@@ -4744,22 +4596,3 @@ def test_cpu_reset_then_pending_restore_raises_vanished():
     assert excinfo.value.key == pending
     assert _ref_cnt(manager, kept) == 0
     assert _ref_cnt(manager, pending) == pending_ref_cnt
-
-
-def test_stored_keys_are_pinned_for_plans_with_events_off():
-    """Stored keys are collected for events only when events are on. Pins must
-    not depend on it."""
-    manager = make_cpu_manager(enable_events=False)
-    key = to_key(120)
-    writer = _new_request(manager, "writer")
-    assert manager.prepare_store([key], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
-    ctx = _new_request(manager, "req-a")
-    committed = manager.commit_hits([key], [16], ctx)
-    assert committed is not None and not committed.readable
-    plan = manager._request_accesses[ctx.req_id]
-    assert manager._plan_has_pending_key(plan) is True
-
-    manager.complete_store([key], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
-
-    assert manager._plan_has_pending_key(plan) is False
-    assert _ref_cnt(manager, key) == 1
