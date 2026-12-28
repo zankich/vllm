@@ -187,10 +187,12 @@ fn continue_final_message_leaves_the_assistant_turn_open() {
             ChatMessage::user("Name a shape."),
             ChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "A circle.".to_string(),
+                phase: None,
             }]),
             ChatMessage::user("Name a color."),
             ChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "The color is".to_string(),
+                phase: None,
             }]),
         ],
         ..crate::ChatRequest::for_test()
