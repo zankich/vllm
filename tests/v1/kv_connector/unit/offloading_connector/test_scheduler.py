@@ -1795,7 +1795,7 @@ def test_vanished_deferred_load_releases_its_commit_pins():
     request = _make_real_partial_tail_request(scheduler, "req")
     req_status = scheduler._req_status["req"]
     boundary_keys = [
-        req_status.register_boundary_key(group_config.group_idx, 28)
+        req_status.register_boundary_key(group_config, 28)
         for group_config in scheduler.config.kv_group_configs
     ]
     writer = ReqContext(req_id="writer")
@@ -3407,7 +3407,7 @@ def test_sync_load_vanished_key_fails_loudly():
     scheduler = _make_partial_tail_scheduler()
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
     request = _make_partial_tail_request(scheduler)
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
     assert "req" in scheduler._current_batch_sync_loads
@@ -4599,7 +4599,7 @@ def test_vanished_pinned_load_follows_kv_load_failure_policy(
     def vanished(keys, positions, req_context):
         raise OffloadKeyVanishedError(next(iter(keys)))
 
-    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.manager.prepare_load = vanished
     runner.new_request(token_ids=[0] * num_tokens)
     req_id = str(runner.req_id)
@@ -4649,7 +4649,7 @@ def test_vanished_pinned_load_follows_kv_load_failure_policy(
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert request.num_computed_tokens == 0
         # The vanished key now answers MISS: the retry recomputes it all.
-        runner.manager.lookup.return_value = LookupResult.MISS
+        runner.manager.lookup.side_effect = _lookup_all(LookupResult.MISS)
         scheduler_output = scheduler.schedule()
         assert request.status == RequestStatus.RUNNING
         (new_req,) = scheduler_output.scheduled_new_reqs
@@ -4676,7 +4676,7 @@ def test_vanished_pinned_load_keeps_prefix_restorable(request_runner, vanish: bo
     def vanished(keys, positions, req_context):
         raise OffloadKeyVanishedError(next(iter(keys)))
 
-    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     if vanish:
         runner.manager.prepare_load = vanished
     runner.manager.on_new_request.return_value = RequestOffloadingContext(
@@ -4715,7 +4715,7 @@ def test_vanished_load_reported_once_across_polls(request_runner):
     def vanished(keys, positions, req_context):
         raise OffloadKeyVanishedError(next(iter(keys)))
 
-    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.manager.prepare_load = vanished
     runner.new_request(token_ids=[0] * num_tokens)
     req_id = str(runner.req_id)
@@ -4760,7 +4760,7 @@ def test_vanished_load_fails_after_every_rank_reports(request_runner):
     def vanished(keys, positions, req_context):
         raise OffloadKeyVanishedError(next(iter(keys)))
 
-    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.manager.prepare_load = vanished
     runner.new_request(token_ids=[0] * 3 * block_size)
     req_id = str(runner.req_id)
@@ -4843,7 +4843,7 @@ def test_vanished_load_fails_the_receive_with_two_cache_groups(request_runner):
     def vanished(keys, positions, req_context):
         raise OffloadKeyVanishedError(next(iter(keys)))
 
-    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.manager.prepare_load = vanished
     runner.new_request(token_ids=[0] * 4 * block_size)
     req_id = str(runner.req_id)

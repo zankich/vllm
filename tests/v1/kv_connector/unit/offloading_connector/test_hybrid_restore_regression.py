@@ -88,8 +88,10 @@ def _restore(scheduler, request, lookup_at_step, on_step=lambda step: None):
 
     step = 0
 
-    def lookup(key, req_context):
-        return LookupResult.RETRY if step == 0 else lookup_at_step(step, key)
+    def lookup(keys, req_context, **kwargs):
+        if step == 0:
+            return [LookupResult.RETRY] * len(keys)
+        return [lookup_at_step(step, key) for key in keys]
 
     scheduler.manager.lookup = lookup
     scheduler.manager.prepare_load = prepare_load
@@ -107,7 +109,10 @@ def _new_request(scheduler):
     scheduler.on_new_request(request)
     req_status = scheduler._req_status[request.request_id]
     stored = list(req_status.group_states[0].offload_keys[: _NUM_TOKENS // _BLOCK_SIZE])
-    stored.extend(req_status.register_boundary_key(g, _TAIL) for g in (0, 1))
+    stored.extend(
+        req_status.register_boundary_key(group_config, _TAIL)
+        for group_config in scheduler.config.kv_group_configs
+    )
     return request, req_status, stored
 
 
@@ -169,7 +174,7 @@ def test_long_hybrid_restore_waits_for_in_flight_store(stored_ok, expected):
     hits = _restore(
         scheduler,
         request,
-        lambda step, key: real_lookup(key, req_status.make_req_context()),
+        lambda step, key: real_lookup([key], req_status.make_req_context())[0],
         complete_after_pending_step,
     )
     assert hits == expected
