@@ -1,7 +1,7 @@
 # Build:    mkdir -p forks \
 #             && git diff fc69555920 HEAD -- vllm/ > forks/v0.36.0z-nightly.patch \
-#             && docker build --build-arg FORK_VERSION=0.36.0z-nightly-rc<n> \
-#                 -t zankich/vllm-openai:0.36.0z-nightly-rc<n> -f Dockerfile .
+#             && docker build --build-arg FORK_VERSION=0.36.0z-nightly \
+#                 -t zankich/vllm-openai:0.36.0z-nightly -f Dockerfile .
 
 # Step 0: build the Rust frontend from this branch's rust/ tree. The
 # base image ships the nightly's vllm-rs, which lacks the fork's
