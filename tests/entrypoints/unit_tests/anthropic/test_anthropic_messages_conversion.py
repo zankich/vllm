@@ -555,6 +555,64 @@ class TestToolResultContent:
         ]
         assert len(user_follow_ups) == 0
 
+    def test_parallel_tool_result_images_follow_all_tool_messages(self):
+        """An image in a non-final parallel tool_result must not split the tool
+        messages: renderers such as Mistral's reject a tool turn after a user
+        turn."""
+        image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+        }
+        request = _make_request(
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": call_id, "name": "f", "input": {}}
+                        for call_id in ("call_a", "call_b", "call_c")
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_a",
+                            "content": "result a",
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_b",
+                            "content": [{"type": "text", "text": "shot"}, image],
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_c",
+                            "content": "result c",
+                        },
+                        {"type": "text", "text": "what next?"},
+                    ],
+                },
+            ]
+        )
+        result = _convert(request)
+
+        assert result.messages[1:] == [
+            {"role": "tool", "tool_call_id": "call_a", "content": "result a"},
+            {"role": "tool", "tool_call_id": "call_b", "content": "shot"},
+            {"role": "tool", "tool_call_id": "call_c", "content": "result c"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAAA"},
+                    },
+                    {"type": "text", "text": "what next?"},
+                ],
+            },
+        ]
+
 
 # ======================================================================
 # Attribution header stripping
