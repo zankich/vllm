@@ -4062,19 +4062,21 @@ def test_lookup_miss_and_evict_when_slot_corrupt_after_store():
     store_and_complete(manager, to_keys([1, 2]), _EMPTY_REQ_CTX, write_slot)
 
     assert (
-        manager.lookup(to_key(1), make_req_context(req_id="first")) is LookupResult.HIT
+        manager.lookup([to_key(1)], make_req_context(req_id="first"))[0]
+        is LookupResult.HIT
     )
 
     tamper_slot(0)
 
     assert (
-        manager.lookup(to_key(1), make_req_context(req_id="second"))
+        manager.lookup([to_key(1)], make_req_context(req_id="second"))[0]
         is LookupResult.MISS
     )
     # Evicted: a subsequent store reuses the freed slot without error.
     store_and_complete(manager, to_keys([3]), _EMPTY_REQ_CTX, write_slot)
     assert (
-        manager.lookup(to_key(3), make_req_context(req_id="third")) is LookupResult.HIT
+        manager.lookup([to_key(3)], make_req_context(req_id="third"))[0]
+        is LookupResult.HIT
     )
 
 
@@ -4095,7 +4097,7 @@ def test_integrity_rejection_emits_removal_event():
 
     tamper_slot(0)
     assert (
-        manager.lookup(to_key(1), make_req_context(req_id="detects"))
+        manager.lookup([to_key(1)], make_req_context(req_id="detects"))[0]
         is LookupResult.MISS
     )
 
@@ -4120,7 +4122,7 @@ def test_in_flight_corrupt_chunk_serves_current_request_and_rejects_next():
 
     # In flight: the verify is skipped and the lookup still answers HIT.
     assert (
-        manager.lookup(to_key(1), make_req_context(req_id="in-flight"))
+        manager.lookup([to_key(1)], make_req_context(req_id="in-flight"))[0]
         is LookupResult.HIT
     )
     assert manager._policy.get(to_key(1)) is not None
@@ -4128,7 +4130,7 @@ def test_in_flight_corrupt_chunk_serves_current_request_and_rejects_next():
     manager.complete_load(to_keys([1]), _EMPTY_REQ_CTX)  # ref_cnt back to 0
 
     # The next request's first lookup rejects the corrupt chunk.
-    assert manager.lookup(to_key(1), make_req_context(req_id="next")) is (
+    assert manager.lookup([to_key(1)], make_req_context(req_id="next"))[0] is (
         LookupResult.MISS
     )
     assert manager._policy.get(to_key(1)) is None
@@ -4147,7 +4149,7 @@ def test_integrity_silent_without_memoryview():
     manager.complete_store(
         out.keys_to_store, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
-    assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
 
 
 def test_checksum_pool_exists_only_while_armed(caplog_vllm):
@@ -4178,13 +4180,13 @@ def test_integrity_verification_once_per_request_context():
 
     ctx_a = make_req_context(req_id="req-a")
     ctx_b = make_req_context(req_id="req-b")
-    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx_a)[0] is LookupResult.HIT
 
     tamper_slot(0)
     # Same request: cached verdict, still HIT (documented design limit).
-    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx_a)[0] is LookupResult.HIT
     # New request: re-verified, rejected, MISS.
-    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+    assert manager.lookup([to_key(1)], ctx_b)[0] is LookupResult.MISS
 
 
 def test_verify_stored_slot_cross_check():
@@ -4264,14 +4266,14 @@ def test_hash_error_leaves_the_whole_store_pending(monkeypatch):
     assert manager._num_write_pending_chunks == 2
     assert manager.get_num_available_chunks() == 0
     for key in keys:
-        assert manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
+        assert manager.lookup([key], _EMPTY_REQ_CTX)[0] is LookupResult.HIT_PENDING
 
     manager.complete_store(
         keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert manager._num_write_pending_chunks == 0
     for key in keys:
-        assert manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT
+        assert manager.lookup([key], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
 
 
 def test_lookup_hashes_each_key_once_per_request(monkeypatch):
@@ -4292,10 +4294,10 @@ def test_lookup_hashes_each_key_once_per_request(monkeypatch):
     ctx_a = make_req_context(req_id="req-a")
     for _ in range(3):
         for key in keys:
-            assert manager.lookup(key, ctx_a) is LookupResult.HIT
+            assert manager.lookup([key], ctx_a)[0] is LookupResult.HIT
     ctx_b = make_req_context(req_id="req-b")
     for key in keys:
-        assert manager.lookup(key, ctx_b) is LookupResult.HIT
+        assert manager.lookup([key], ctx_b)[0] is LookupResult.HIT
 
     assert calls == 128
 
@@ -4309,7 +4311,9 @@ def test_integrity_rejection_keeps_available_chunk_count():
     chunk = manager._policy.get(keys[0])
     assert chunk is not None
     tamper_slot(int(chunk.chunk_id))
-    assert manager.lookup(keys[0], make_req_context(req_id="r")) is LookupResult.MISS
+    assert (
+        manager.lookup([keys[0]], make_req_context(req_id="r"))[0] is LookupResult.MISS
+    )
 
     assert manager.get_num_available_chunks() == before
 
@@ -4333,7 +4337,7 @@ def test_lookup_after_request_finished_retains_no_state(caplog_vllm):
     manager.on_new_request(ctx)
     manager.on_request_finished(ctx)
 
-    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx)[0] is LookupResult.HIT
 
     assert "finished" not in manager._request_accesses
     assert not [r for r in caplog_vllm.records if "after it finished" in r.message]
@@ -4345,11 +4349,11 @@ def test_lookup_after_request_finished_rejects_corrupt_slot():
     ctx = make_req_context(req_id="finished")
     manager.on_new_request(ctx)
     manager.on_request_finished(ctx)
-    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx)[0] is LookupResult.HIT
 
     tamper_slot(0)
 
-    assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+    assert manager.lookup([to_key(1)], ctx)[0] is LookupResult.MISS
 
 
 def test_prepare_load_raises_on_vanished_key_before_consuming(caplog_vllm):
@@ -4368,11 +4372,11 @@ def test_prepare_load_raises_on_vanished_key_before_consuming(caplog_vllm):
     ctx_a = make_req_context(req_id="req-a")
     ctx_b = make_req_context(req_id="req-b")
 
-    assert manager.lookup(to_key(1), ctx_a) is LookupResult.HIT
-    assert manager.lookup(to_key(2), ctx_a) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx_a)[0] is LookupResult.HIT
+    assert manager.lookup([to_key(2)], ctx_a)[0] is LookupResult.HIT
 
     tamper_slot(0)
-    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+    assert manager.lookup([to_key(1)], ctx_b)[0] is LookupResult.MISS
     assert manager._policy.get(to_key(1)) is None
 
     # The vanished key comes last, so an incremental consumer would already
@@ -4396,11 +4400,11 @@ def test_prepare_load_raises_on_vanished_key_before_consuming(caplog_vllm):
     # Request finish tolerates the vanished key.
     manager.on_request_finished(ctx_a)
 
-    assert manager.lookup(to_key(1), make_req_context(req_id="req-c")) is (
+    assert manager.lookup([to_key(1)], make_req_context(req_id="req-c"))[0] is (
         LookupResult.MISS
     )
     store_and_complete(manager, to_keys([3]), _EMPTY_REQ_CTX, write_slot)
-    assert manager.lookup(to_key(3), make_req_context(req_id="req-d")) is (
+    assert manager.lookup([to_key(3)], make_req_context(req_id="req-d"))[0] is (
         LookupResult.HIT
     )
 
@@ -4423,7 +4427,7 @@ def test_rejected_after_load_finish_tolerates_vanished_key(cache_policy):
     assert rejected_chunk is not None
     tamper_slot(int(rejected_chunk.chunk_id))
     ctx_b = make_req_context(req_id="req-b")
-    assert manager.lookup(to_key(1), ctx_b) is LookupResult.MISS
+    assert manager.lookup([to_key(1)], ctx_b)[0] is LookupResult.MISS
 
     manager.on_request_finished(ctx_a)
 

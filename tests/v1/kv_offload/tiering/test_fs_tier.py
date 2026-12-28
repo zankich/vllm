@@ -2054,7 +2054,7 @@ def test_load_rejects_payload_tampered_in_place(fs_tier):
     results = drain(tier)
     assert not results[0].success, "tampered payload must fail the load"
     assert not os.path.exists(path), "tampered payload must be removed"
-    assert tier.lookup(key(0), ctx) in (LookupResult.MISS, LookupResult.RETRY)
+    assert tier.lookup([key(0)], ctx)[0] in (LookupResult.MISS, LookupResult.RETRY)
 
 
 def test_load_rejects_block_written_under_a_different_key(fs_tier):
@@ -2075,7 +2075,7 @@ def test_load_rejects_block_written_under_a_different_key(fs_tier):
     results = drain(tier)
     assert not results[0].success, "wrong-for-key payload must fail the load"
     assert not os.path.exists(path0), "rejected payload must be removed"
-    assert tier.lookup(key(0), ctx) in (LookupResult.MISS, LookupResult.RETRY)
+    assert tier.lookup([key(0)], ctx)[0] in (LookupResult.MISS, LookupResult.RETRY)
 
 
 def test_load_rejects_transplanted_integrity_record(fs_tier):
@@ -2304,8 +2304,8 @@ def test_postcheck_failure_keeps_verified_prefix(fs_tier):
     assert results[0].successful_keys == (key(0),)
     assert not os.path.exists(path1)
     assert os.path.exists(tier.file_mapper.get_file_name(key(0)))
-    assert tier.lookup(key(0), ctx) == LookupResult.HIT
-    assert tier.lookup(key(1), ctx) == LookupResult.MISS
+    assert tier.lookup([key(0)], ctx)[0] == LookupResult.HIT
+    assert tier.lookup([key(1)], ctx)[0] == LookupResult.MISS
 
 
 def test_file_vanishing_after_the_read_keeps_verified_prefix(fs_tier, monkeypatch):
