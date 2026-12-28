@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Simulate the fork stack as sequential cherry-picks onto a new upstream tag.
-# Usage: simulate-picks.sh <old-upstream-tag> <fork-ref> <new-upstream-tag> [out-dir]
+# Simulate the fork stack as sequential cherry-picks onto a new upstream base.
+# Usage: simulate-picks.sh <old-upstream-base> <fork-ref> <new-upstream-base> [out-dir]
+# A base is a tag name, or any commit for a nightly port.
 # Output: <out-dir>/sim.tsv with one row per fork commit: index, sha, clean|CONFLICT, files, subject.
 # Conflicts are committed with markers so later picks keep going, so later rows
 # can cascade from earlier ones. Treat the conflict count as an upper bound.
@@ -12,12 +13,20 @@ new_tag=${3:?new upstream tag}
 out=${4:-/tmp/port-sim}
 
 repo=$(git rev-parse --show-toplevel)
+
+# A tag wins over a branch of the same name. Anything else is read as a commit.
+resolve() {
+  git -C "$repo" rev-parse --verify -q "refs/tags/$1^{commit}" ||
+    git -C "$repo" rev-parse --verify "$1^{commit}"
+}
+old_base=$(resolve "$old_tag")
+new_base=$(resolve "$new_tag")
 scratch="$out/scratch"
 mkdir -p "$out"
 rm -f "$out/sim.tsv"
 
-base=$(git -C "$repo" merge-base "$fork_ref" "refs/tags/$old_tag")
-git -C "$repo" worktree add --detach "$scratch" "refs/tags/$new_tag" >/dev/null
+base=$(git -C "$repo" merge-base "$fork_ref" "$old_base")
+git -C "$repo" worktree add --detach "$scratch" "$new_base" >/dev/null
 trap 'git -C "$repo" worktree remove --force "$scratch" >/dev/null 2>&1 || true' EXIT
 
 cd "$scratch"
