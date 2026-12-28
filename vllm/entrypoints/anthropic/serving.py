@@ -654,7 +654,7 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Convert tool_result block to OpenAI format."""
         if role == "user":
-            cls._convert_user_tool_result(block, openai_messages)
+            cls._convert_user_tool_result(block, openai_messages, content_parts)
         else:
             tool_result_text = str(block.content) if block.content else ""
             content_parts.append(
@@ -663,9 +663,13 @@ class AnthropicServingMessages(OpenAIServingChat):
 
     @classmethod
     def _convert_user_tool_result(
-        cls, block, openai_messages: list[dict[str, Any]]
+        cls,
+        block,
+        openai_messages: list[dict[str, Any]],
+        content_parts: list[dict[str, Any]],
     ) -> None:
-        """Convert user tool_result with text and image support."""
+        """Convert user tool_result to a tool message. Its images join the user
+        message's own parts, which follow every tool message of the turn."""
         tool_text = ""
         tool_image_urls: list[str] = []
         tool_reference: list[dict[str, Any]] = []
@@ -707,17 +711,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                 "content": tool_content,
             }
         )
-
-        if tool_image_urls:
-            openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [  # type: ignore[dict-item]
-                        {"type": "image_url", "image_url": {"url": img}}
-                        for img in tool_image_urls
-                    ],
-                }
-            )
+        content_parts.extend(
+            {"type": "image_url", "image_url": {"url": img}} for img in tool_image_urls
+        )
 
     @classmethod
     def _build_base_request(
