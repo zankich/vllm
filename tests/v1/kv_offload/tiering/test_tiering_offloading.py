@@ -4048,15 +4048,15 @@ class TestTieringOffloadingManager:
         lookup = self.primary_tier.lookup
         lookups = 0
 
-        def corrupting_lookup(key, req_context, **kwargs):
+        def corrupting_lookup(keys, req_context, **kwargs):
             nonlocal lookups
-            result = lookup(key, req_context, **kwargs)
-            if key == corrupt and req_context.req_id == ctx.req_id:
+            results = lookup(keys, req_context, **kwargs)
+            if corrupt in keys and req_context.req_id == ctx.req_id:
                 lookups += 1
                 if lookups == 1:
-                    assert result is LookupResult.HIT
+                    assert results[keys.index(corrupt)] is LookupResult.HIT
                     self._corrupt_slot(corrupt)
-            return result
+            return results
 
         monkeypatch.setattr(self.primary_tier, "lookup", corrupting_lookup)
         self._simulate_on_schedule_end()

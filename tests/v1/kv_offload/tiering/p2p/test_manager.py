@@ -256,6 +256,7 @@ def test_row_layout_is_part_of_the_peer_fingerprint(monkeypatch):
             config=replace(make_offloading_config(), row_layout=row_layout),
             async_init=False,
             blocks_per_chunk=1,
+            store_triggers=(StoreTrigger.ON_COMPUTE,),
         )
         P2PSecondaryTierManager(
             offloading_spec=spec, parent_ctx=_parent_ctx(memoryview(bytearray(16)))
