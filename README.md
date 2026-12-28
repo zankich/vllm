@@ -141,7 +141,7 @@ on it.
 
 What ran on this base, by card:
 
-- Four RTX 3090 Ti (SM86): the GPU-only tests of the patches, which cover the Triton FP8 KV path, the QSA FP8 KV cache, the Mistral 5 kernels and indexer, custom all-reduce over PCIe P2P, the model loader and the HiSparse unit tests. Mistral 5 and a HiSparse stack each served at tensor parallel 2 by pipeline parallel 2 with the CPU and fs offload tiers, compared against the previous image on a graded battery with needles up to 150k tokens. Mistral 5 serves from this image.
+- Four RTX 3090 Ti (SM86): the GPU-only tests of the patches, which cover the Triton FP8 KV path, the QSA FP8 KV cache, the Mistral 5 kernels and indexer, custom all-reduce over PCIe P2P, the model loader and the HiSparse unit tests. Mistral 5 and a HiSparse stack each served at tensor parallel 2 by pipeline parallel 2 with the CPU and fs offload tiers, compared against the previous image on a graded battery with needles up to 150k tokens. Mistral 5 serves from this image. These cards run the [aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules) fork of the NVIDIA open kernel modules, which enables PCIe P2P between them. The stock driver reports no P2P on these cards, and custom all-reduce over PCIe P2P is then not used.
 - Two RTX 3060 (SM86): Qwen4-35B-A3B with the FP8 QSA cache on two pipeline stages with HiSparse and the offload tiers. It serves from this image.
 - One SM120 card: Qwen4-35B-A3B serves from this image. The SM120 kernel tests and a 250k-token HiSparse prompt have not run there.
 
