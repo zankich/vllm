@@ -301,6 +301,9 @@ Prove the mapped result is what you meant to ship: a real baseline, gates that c
   stale the moment its check runs.
 - Keep commit messages declarative and short, describing what the diff does rather than how it
   was reached.
+- The README describes this branch only. It carries no list of earlier branches and no status
+  that says whether a patch came from one: every port re-evaluates each patch, so a row states
+  what the commit does, where it stands upstream and any check that has not run.
 
 ---
 
