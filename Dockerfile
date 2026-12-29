@@ -1,5 +1,5 @@
 # Build:    mkdir -p forks \
-#             && git diff fc69555920 HEAD -- vllm/ > forks/v0.36.0z-nightly.patch \
+#             && git diff 5a75d5f1ae HEAD -- vllm/ > forks/v0.36.0z-nightly.patch \
 #             && docker build --build-arg FORK_VERSION=0.36.0z-nightly \
 #                 -t zankich/vllm-openai:0.36.0z-nightly -f Dockerfile .
 
@@ -15,11 +15,11 @@ RUN cd /src/rust \
         --manifest-path src/cmd/Cargo.toml --bin vllm-rs --features native-tls-vendored \
     && cp target/release/vllm-rs /vllm-rs
 
-# Step 1: start from the upstream nightly at fc6955592016, pinned by
+# Step 1: start from the upstream nightly at 5a75d5f1ae90, pinned by
 # commit tag. Its kernels cover sm_86 and sm_120; the fork patches are
 # Python, Triton and the Rust frontend binary, so no extension rebuild
 # is needed.
-FROM vllm/vllm-openai:nightly-fc6955592016cc3ab267446c9613936ef35e7823
+FROM vllm/vllm-openai:nightly-5a75d5f1ae90e6fdc92997f247f6a850f01e6d12
 ARG FORK_VERSION
 
 # Step 2: apply the fork patches. The diff carries vllm/ source
@@ -62,7 +62,7 @@ RUN pip show vllm > /tmp/vllm-before.txt \
 
 # Step 3.5: stamp the fork version. The base image's build
 # generates vllm/_version.py from the upstream commit via
-# vcs-versioning, so the image reports "0.36.0rc1.dev564+gfc6955592", and the fork layer
+# vcs-versioning, so the image reports "0.36.0rc1.dev929+g5a75d5f1a", and the fork layer
 # must report the fork version. Only the version string changes:
 # __version_tuple__ and commit_id stay upstream's (the tuple feeds
 # collect_env's per-element checks), and pip's dist metadata stays
@@ -79,7 +79,7 @@ import pathlib
 version = os.environ["FORK_VERSION"]
 p = pathlib.Path(importlib.util.find_spec("vllm").origin).parent / "_version.py"
 src = p.read_text(encoding="utf-8")
-old = "__version__ = version = '0.36.0rc1.dev564+gfc6955592'"
+old = "__version__ = version = '0.36.0rc1.dev929+g5a75d5f1a'"
 assert old in src, f"unexpected _version.py: {src!r}"
 src = src.replace(old, f"__version__ = version = {version!r}")
 p.write_text(src, encoding="utf-8")
@@ -152,7 +152,6 @@ checks = [
     ("v1/kv_offload/integrity.py", "def block_checksum"),
     ("v1/kv_offload/base.py", "class OffloadKeyVanishedError"),
     ("v1/kv_offload/cpu/manager.py", "def verify_stored_slot"),
-    ("v1/kv_offload/cpu/manager.py", "def _pin_for_plans"),
     ("v1/kv_offload/cpu/shared_offload_region.py", "def _reclaim_orphaned_regions"),
     ("v1/kv_offload/cpu/endpoints/local.py", "def _region_registration_lock"),
     ("v1/kv_offload/tiering/fs/manager.py", "persisted_keys"),

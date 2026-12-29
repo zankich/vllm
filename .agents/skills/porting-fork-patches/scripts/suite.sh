@@ -2,7 +2,8 @@
 # Run pytest on the CPU inside the upstream image, with the tree's tests/ and every
 # vllm/ file that differs from the base commit mounted over the installed package.
 # calib/, examples/ and rust/ are mounted too when the tree has them.
-# Usage: [COLLECT=1] [IMAGE=..] [TREE=..] [BASE=..] suite.sh <label> <pytest args>
+# Usage: [COLLECT=1] [GPUS=0,1] [IMAGE=..] [TREE=..] [BASE=..] suite.sh <label> <pytest args>
+# GPUS names the devices a GPU window hands to the run; without it the run has no device.
 # Test paths are the arguments under tests/ or calib/. Write options that take a path
 # as --option=path.
 # Output: $PORT_RUN/<label>.xml and .txt, or <label>.collect with COLLECT=1.
@@ -109,8 +110,12 @@ pytest+=(-p no:cacheprovider --continue-on-collection-errors)
 rc=0
 # A failed install exits 97 so it cannot pass for pytest's exit 1.
 # shellcheck disable=SC2016
+device=(-e CUDA_VISIBLE_DEVICES= -e VLLM_TARGET_DEVICE=cpu)
+if [[ -n ${GPUS:-} ]]; then
+  device=(--gpus all -e "CUDA_VISIBLE_DEVICES=$GPUS")
+fi
 docker run --rm --shm-size=8g -w /w --entrypoint bash \
-  -e CUDA_VISIBLE_DEVICES= -e VLLM_TARGET_DEVICE=cpu "${mounts[@]}" "$image" \
+  "${device[@]}" "${mounts[@]}" "$image" \
   -c 'pip install -q pytest pytest-asyncio tblib || exit 97; exec "$@"' suite "${pytest[@]}" \
   2>&1 | tee -a "$text" || rc=${PIPESTATUS[0]}
 
