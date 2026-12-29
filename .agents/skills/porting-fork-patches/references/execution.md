@@ -401,6 +401,10 @@ matching mechanic. Do not use one mechanic for the whole stack.
 - **Push the branch first, then move the tags, then publish the image**, in that order, and check
   the remote listing before and after each outward-facing change.
 
+- **Fetch the source branch again before the push.** A fix that landed on it after the cut is
+  missing from the port. Pick it, run the suite that covers it and record that it landed after
+  the device window.
+
 - **A build that stamps the moving tag as a side effect promotes every stack that references it
   on the next recreate.** Verify the tag wiring against a stubbed container client, covering both
   the default-tag path and the explicit-tag path. The two have behaved differently before, with

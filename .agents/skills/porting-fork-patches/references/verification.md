@@ -200,6 +200,9 @@ Prove the mapped result is what you meant to ship: a real baseline, gates that c
   difference.
 - Run a node that fails on a card against the stock image on the same card and record both
   outcomes. Only a failure stock does not share belongs to the port.
+- A serving profile does not reach the offload tiers by itself. Send more unique prompt tokens
+  than the device cache holds between a prompt and its repeat, then read the tier's own hit
+  counter and compare the greedy output with the cold one.
 
 ---
 
@@ -276,6 +279,12 @@ Prove the mapped result is what you meant to ship: a real baseline, gates that c
 - When one node fails many later nodes in the same file, run the file alone and then with the
   suspect node first. A test that mutates a shared module-level object poisons the rest of the
   process.
+- A node the comparison reports lost may only carry a new id. A case the fork inserts into a
+  parametrize list shifts the index in every id after it. Compare the parameter values on both
+  sides before recording a loss.
+- A base whose compiled extension links the driver library cannot import its platform module in
+  a container without devices, on stock and on the port alike. Record the nodes that need that
+  import as device-owed and run them on a card.
 
 ---
 
@@ -327,6 +336,12 @@ what judgment normalizes away.
 - A task that lands a source branch's commits cleanly records
   `git diff --stat <source-branch> HEAD -- vllm tests` printing nothing as its own equivalence
   gate. The whole-branch comparison still runs against every source at the final tip.
+- When the source is the previous port of the same stack, rolled onto a newer base,
+  `git range-diff <old-base>..<old-branch> <new-base>..<new-branch>` pairs the commits. An entry
+  that differs by its pick trailer alone applied unchanged. Every other entry is a hand
+  resolution, read against the upstream change that forced it, and those entries are the review
+  surface of the roll. A commit on one side only is a drop or a port-only commit and carries its
+  own disposition.
 
 ---
 
