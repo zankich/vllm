@@ -79,8 +79,8 @@ class _RequestCacheAccess:
     # per request: a retry of a failed offer, or a re-offer after preemption,
     # is not another use of the content.
     counted_keys: set[OffloadKey] = field(default_factory=set)
-    # Keys whose slot checksum this request already verified.
-    verified_keys: set[OffloadKey] = field(default_factory=set)
+    # The chunk on which this request verified each key's slot checksum.
+    verified_chunks: dict[OffloadKey, ChunkStatus] = field(default_factory=dict)
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -445,7 +445,7 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> bool:
         """Whether a ready chunk still holds the bytes its store recorded.
 
-        Each request hashes a key once and trusts the verdict afterwards. A
+        Each request hashes a chunk once and trusts the verdict afterwards. A
         referenced chunk is served unverified, since its holder relies on it:
         an in-flight load, a cascade or peer read, or a commit pin. A finished
         request keeps no state, so a late lookup verifies without recording the
@@ -455,13 +455,13 @@ class CPUOffloadingManager(OffloadingManager):
             return True
         finished = req_context.req_id in self._finished_req_ids
         state = None if finished else self._get_request_cache_access(req_context)
-        if state is not None and key in state.verified_keys:
+        if state is not None and state.verified_chunks.get(key) is chunk:
             return True
         if self._slot_checksum(key) != self._integrity.get(key):
             self._reject_corrupt_chunk(key)
             return False
         if state is not None:
-            state.verified_keys.add(key)
+            state.verified_chunks[key] = chunk
         return True
 
     @override

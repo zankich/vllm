@@ -4189,6 +4189,22 @@ def test_integrity_verification_once_per_request_context():
     assert manager.lookup([to_key(1)], ctx_b)[0] is LookupResult.MISS
 
 
+def test_a_key_stored_again_is_verified_again_by_the_same_request():
+    """A verdict covers the store it was taken on. Once the chunk is evicted
+    and the key stored again, the same request checks the new bytes."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=1)
+    key, other = to_keys([1, 2])
+    ctx = make_req_context(req_id="reader")
+    store_and_complete(manager, [key], _EMPTY_REQ_CTX, write_slot)
+    assert manager.lookup([key], ctx)[0] is LookupResult.HIT
+
+    store_and_complete(manager, [other], _EMPTY_REQ_CTX, write_slot)
+    store_and_complete(manager, [key], _EMPTY_REQ_CTX, write_slot)
+    tamper_slot(0)
+
+    assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+
+
 def test_verify_stored_slot_cross_check():
     """The cascade cross-check source: whether given bytes match the
     checksum recorded at this key's CPU-store completion. True/False for
