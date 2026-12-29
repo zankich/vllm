@@ -4189,6 +4189,31 @@ def test_integrity_verification_once_per_request_context():
     assert manager.lookup([to_key(1)], ctx_b)[0] is LookupResult.MISS
 
 
+def test_commit_refuses_a_corrupt_key_that_landed_after_the_first_commit():
+    """A key still being stored at a plan's first commit has no lookup verdict.
+    The commit after it lands must check it before the pin exempts it."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(num_chunks=4)
+    ready, pending = to_keys([1, 2])
+    store_and_complete(manager, [ready], _EMPTY_REQ_CTX, write_slot)
+    out = manager.prepare_store(
+        [pending], [32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
+    (chunk_id,) = (int(chunk) for chunk in out.store_spec.chunk_ids)
+    write_slot(chunk_id, 2)
+    ctx = make_req_context(req_id="reader")
+
+    assert manager.commit_hits([ready, pending], [16, 32], ctx) is not None
+    manager.complete_store(
+        [pending], [32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    tamper_slot(chunk_id)
+
+    assert manager.commit_hits([ready, pending], [16, 32], ctx) is None
+    assert manager.is_evictable(pending) is None
+    assert manager.is_evictable(ready) is True
+
+
 def test_a_key_stored_again_is_verified_again_by_the_same_request():
     """A verdict covers the store it was taken on. Once the chunk is evicted
     and the key stored again, the same request checks the new bytes."""

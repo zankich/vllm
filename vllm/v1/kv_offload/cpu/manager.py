@@ -479,7 +479,11 @@ class CPUOffloadingManager(OffloadingManager):
         ready: dict[OffloadKey, ChunkStatus] = {}
         for key in sources:
             chunk = self._get_hit_chunk(key)
-            if chunk is None:
+            # A key that was pending at its lookup is verified here, before the
+            # pin exempts it.
+            if chunk is None or (
+                chunk.is_ready and not self._verify_hit(key, chunk, req_context)
+            ):
                 self._release_commit_pins(req_context.req_id)
                 return None
             if chunk.is_ready:
