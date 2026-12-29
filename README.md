@@ -50,6 +50,8 @@ Verification lists what ran and on which cards.
 | `offloading connector: a drain waits for commit pins to go` | prevents the last chunks of a finished request from being dropped when the CPU tier is full of chunks pinned for a request that is about to load them | fork-local | |
 | `kv_offload: keep a verified prefix and name a lost key` | prevents a payload file that disappears during a load from discarding the verified blocks ahead of it | fork-local | |
 | `kv_offload tiering: settle a promotion whose hashing fails` | prevents a promotion from a secondary tier whose checksum pass raises from leaving its chunks pending forever. The write now fails and the error is raised | fork-local | |
+| `kv_offload cpu: verify a key again once it is stored again` | prevents a request that verified a key from serving the same key unchecked after its chunk was evicted and the key stored again. The verdict now belongs to the chunk it was taken on | fork-local | |
+| `kv_offload cpu: verify a ready key at its commit` | prevents a key that was still being stored at a plan's first commit from being pinned, and then loaded, without a checksum pass. Only the tiered primary tier takes checksums and it commits through its own lookup, so no shipped configuration reached this | fork-local | |
 
 ### HiSparse
 
