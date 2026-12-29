@@ -4230,6 +4230,42 @@ def test_a_key_stored_again_is_verified_again_by_the_same_request():
     assert manager.lookup([key], ctx)[0] is LookupResult.MISS
 
 
+def test_batched_lookup_answers_each_key_and_rejects_a_corrupt_one_once():
+    """One call answers every key in order. A corrupt chunk is evicted at its
+    first position, so a repeat of the key in the same batch finds nothing."""
+    manager, write_slot, tamper_slot = make_armed_integrity_manager(
+        num_chunks=4, enable_events=True
+    )
+    good, corrupt, pending, missing = to_keys([1, 2, 3, 4])
+    store_and_complete(manager, [good, corrupt], _EMPTY_REQ_CTX, write_slot)
+    assert (
+        manager.prepare_store(
+            [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        is not None
+    )
+    chunk = manager._policy.get(corrupt)
+    assert chunk is not None
+    tamper_slot(int(chunk.chunk_id))
+    available = manager.get_num_available_chunks()
+    list(manager.take_events())
+
+    results = manager.lookup(
+        [good, corrupt, pending, missing, corrupt], make_req_context(req_id="reader")
+    )
+
+    assert list(results) == [
+        LookupResult.HIT,
+        LookupResult.MISS,
+        LookupResult.HIT_PENDING,
+        LookupResult.MISS,
+        LookupResult.MISS,
+    ]
+    removed = [event for event in manager.take_events() if event.removed]
+    assert [list(event.keys) for event in removed] == [[corrupt]]
+    assert manager.get_num_available_chunks() == available
+
+
 def test_verify_stored_slot_cross_check():
     """The cascade cross-check source: whether given bytes match the
     checksum recorded at this key's CPU-store completion. True/False for
