@@ -4204,6 +4204,7 @@ def test_commit_refuses_a_corrupt_key_that_landed_after_the_first_commit():
     ctx = make_req_context(req_id="reader")
 
     assert manager.commit_hits([ready, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(ready) is False
     manager.complete_store(
         [pending], [32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
